@@ -82,57 +82,98 @@ jobs:
             core.setOutput('trusted_base', String(trustedBase));
             core.setOutput('is_fork', String(pr.head.repo?.full_name !== repoFullName));
 
-  measure:
-    name: Probe Coverage A/B
+  selftest:
+    name: Probe Coverage Selftests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: resolve
+    if: needs.resolve.outputs.head_sha != ''
+    env:
+      UV_NO_SYNC: '1'
+      GO_PROBE_STRICT: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
+          cache-dependency-path: gateway/go.sum
+      - &uv
+        uses: astral-sh/setup-uv@v6
+        if: hashFiles('libs/wing-probe/uv.lock') != ''
+        with:
+          enable-cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
+          cache-dependency-glob: libs/wing-probe/uv.lock
+      - &python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Selftests (strict Go collection, A/B and rendering)
+        run: |
+          set -euo pipefail
+          TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/wpc.XXXXXX")
+          export TMPDIR
+          uv sync --project libs/wing-probe --locked
+          libs/wing-probe/.venv/bin/python -m pytest -q --basetemp "$TMPDIR/selftest" scripts/ci/go_probe_coverage_selftest.py
+
+  # Separate job outputs keep each artifact ID pinned even on a partial rerun.
+  base:
+    name: Probe Coverage merge-base
     runs-on: ubuntu-latest
     timeout-minutes: 60
     needs: resolve
     if: needs.resolve.outputs.head_sha != ''
-    outputs:
-      comparison_id: ${{ steps.upload.outputs.artifact-id }}
-    defaults:
-      run:
-        working-directory: head
-    env:
+    outputs: &side_outputs
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    env: &side_env
       UV_NO_SYNC: '1'
       GO_PROBE_STRICT: '1'
+      PROBE_WORKERS: '8'
+      CARGO_INCREMENTAL: '0'
       BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
       HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
-    steps:
-      - name: Checkout PR head
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.head_sha }}
-          fetch-depth: 0
-          path: head
-          persist-credentials: false
-
-      - name: Checkout Go coverage tools at the workflow revision
+    steps: &side_steps
+      - &tools
+        name: Checkout Go coverage tools at the workflow revision
         uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
           path: tools
           persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
-
-      - name: Install ripgrep
-        run: sudo apt-get update && sudo apt-get install -y ripgrep
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: actions/setup-go@v6
+      - &go
+        uses: actions/setup-go@v6
         with:
           go-version-file: tools/gateway/go.mod
           cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
           cache-dependency-path: tools/gateway/go.sum
-
-      - uses: actions/setup-python@v6
+      # The cache version includes the absolute target path. Match probe-check's checkout.
+      - name: Keep tools outside the measured checkout
+        run: mv tools "$RUNNER_TEMP/tools"
+      - name: Checkout PR head
+        uses: actions/checkout@v4
         with:
-          python-version: '3.12'
+          ref: ${{ needs.resolve.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout merge-base
+        if: github.job == 'base'
+        run: git checkout --detach "$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
+      - *uv
+      - *python
+      - name: Install ripgrep
+        run: command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        if: >-
+          needs.resolve.outputs.is_fork == 'false' && hashFiles('gateway/go.mod') != '' &&
+          hashFiles('libs/wing-probe/uv.lock') != ''
+        with:
+          shared-key: probe-cli
+          workspaces: . -> target
+          save-if: false
 
       - name: Allocate short paths for probe sockets
         id: scratch
@@ -142,38 +183,107 @@ jobs:
           mkdir "$scratch/t"
           echo "path=$scratch" >> "$GITHUB_OUTPUT"
 
-      - name: Selftests (strict Go collection, A/B and rendering)
-        working-directory: tools
-        env:
-          TMPDIR: ${{ steps.scratch.outputs.path }}/t
-        run: |
-          set -euo pipefail
-          uv sync --project libs/wing-probe --locked
-          libs/wing-probe/.venv/bin/python -m pytest -q --basetemp "$TMPDIR/selftest" scripts/ci/go_probe_coverage_selftest.py
-
       - name: Measure pinned Go coverage
-        if: "!cancelled() && steps.scratch.outcome == 'success'"
         env:
           SCRATCH: ${{ steps.scratch.outputs.path }}
           TMPDIR: ${{ steps.scratch.outputs.path }}/t
+          SIDE: ${{ github.job }}
         run: |
           set -euo pipefail
-          python3 "$GITHUB_WORKSPACE/tools/scripts/ci/probe_coverage_ab.py" \
+          python3 "$RUNNER_TEMP/tools/scripts/ci/probe_coverage_ab.py" --side "$SIDE" \
             --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" \
             --head-worktree "$PWD" --workdir "$SCRATCH/ab" \
-            --out-json "$SCRATCH/ab/probe-coverage-ab.json"
+            --out-json "$SCRATCH/ab/evidence/$SIDE/side.json"
 
-      - name: Upload comparison and Go collection evidence
+      - name: Upload side evidence
         id: upload
         if: always() && !cancelled() && steps.scratch.outputs.path != ''
         uses: actions/upload-artifact@v4
         with:
+          name: probe-coverage-${{ github.job }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ steps.scratch.outputs.path }}/ab/evidence/${{ github.job }}/side.json
+            ${{ steps.scratch.outputs.path }}/ab/evidence/${{ github.job }}/coverage-go.out
+            ${{ steps.scratch.outputs.path }}/ab/evidence/${{ github.job }}/probe-go-execution.json
+            ${{ steps.scratch.outputs.path }}/ab/evidence/${{ github.job }}/collection.log
+          if-no-files-found: error
+          retention-days: 14
+
+  head:
+    name: Probe Coverage head
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: resolve
+    if: needs.resolve.outputs.head_sha != ''
+    outputs: *side_outputs
+    env: *side_env
+    steps: *side_steps
+
+  measure:
+    name: Probe Coverage A/B
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [resolve, selftest, base, head]
+    if: always() && !cancelled() && needs.resolve.outputs.head_sha != ''
+    outputs:
+      comparison_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - *tools
+      - *go
+      - *python
+      - name: Checkout pinned history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+          fetch-depth: 0
+          path: head
+          persist-credentials: false
+
+      - name: Download base evidence
+        if: always() && !cancelled() && needs.base.outputs.artifact_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.base.outputs.artifact_id }}
+          path: ab/evidence/base
+          merge-multiple: true
+      - name: Download head evidence
+        if: always() && !cancelled() && needs.head.outputs.artifact_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.head.outputs.artifact_id }}
+          path: ab/evidence/head
+          merge-multiple: true
+
+      - name: Verify and compare pinned evidence
+        if: always() && !cancelled()
+        env:
+          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          python3 tools/scripts/ci/probe_coverage_ab.py --combine \
+            --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" \
+            --head-worktree head --workdir ab --out-json ab/probe-coverage-ab.json
+
+      - name: Propagate selftest and measurement failures
+        if: >-
+          always() && !cancelled() && (needs.selftest.result != 'success' ||
+          needs.base.result != 'success' || needs.head.result != 'success')
+        run: |
+          echo "::error::Selftest ${{ needs.selftest.result }}, base ${{ needs.base.result }}, head ${{ needs.head.result }}"
+          exit 1
+
+      - name: Upload comparison and Go collection evidence
+        id: upload
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v4
+        with:
           name: ${{ github.run_attempt == '1' && 'probe-coverage-ab' || format('probe-coverage-ab-attempt-{0}', github.run_attempt) }}
           path: |
-            ${{ steps.scratch.outputs.path }}/ab/probe-coverage-ab.json
-            ${{ steps.scratch.outputs.path }}/ab/evidence/*/coverage-go.out
-            ${{ steps.scratch.outputs.path }}/ab/evidence/*/probe-go-execution.json
-            ${{ steps.scratch.outputs.path }}/ab/evidence/*/collection.log
+            ab/probe-coverage-ab.json
+            ab/evidence/*/coverage-go.out
+            ab/evidence/*/probe-go-execution.json
+            ab/evidence/*/collection.log
           if-no-files-found: warn
           retention-days: 14
 

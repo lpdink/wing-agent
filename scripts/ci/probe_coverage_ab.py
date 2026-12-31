@@ -264,16 +264,108 @@ def baseline_gap(tree: Path, sha: str) -> str | None:
     return None
 
 
+def check_tree(tree: Path, sha: str) -> None:
+    if git(tree, "rev-parse", "HEAD").strip() != sha or git(
+        tree, "status", "--porcelain"
+    ):
+        raise ValueError(f"Go probe A/B requires a clean worktree checked out at {sha}")
+
+
+def collect_side(
+    args: argparse.Namespace, tree: Path, evidence: Path
+) -> dict[str, Any]:
+    # CI checks out each revision at the workspace root so both builds can restore target/.
+    side = args.side
+    result: dict[str, Any] = {
+        "head_sha": args.head_ref,
+        "target_sha": args.base_ref,
+        "errors": [],
+    }
+    try:
+        if not all(
+            re.fullmatch(r"[0-9a-f]{40}", result[key])
+            for key in ("head_sha", "target_sha")
+        ):
+            raise ValueError("CI measurements require pinned head and target SHAs")
+        sha = args.head_ref
+        if side == "base":
+            sha = git(tree, "merge-base", args.base_ref, args.head_ref).strip()
+        check_tree(tree, sha)
+        if side == "head" and not (tree / "libs/wing-probe/uv.lock").is_file():
+            raise ValueError("head requires a standalone locked Probe project")
+        if side == "base" and (gap := baseline_gap(tree, sha)):
+            result.update(merge_base=sha, baseline_gap=gap)
+        else:
+            result[side], _ = measure(tree, evidence / side, sha)
+            if error := result[side].get("error"):
+                result["errors"].append(error)
+    except (OSError, ValueError) as error:
+        result["errors"].append(str(error))
+    return result
+
+
+def read_side(
+    tree: Path, evidence: Path, sha: str, pins: dict[str, Any]
+) -> tuple[dict[str, Any], LineCounts]:
+    name = evidence.name
+    try:
+        data = json.loads((evidence / "side.json").read_text(encoding="utf-8"))
+        for key in ("head_sha", "target_sha"):
+            if data[key] != pins[key]:
+                raise ValueError(f"{key} does not match pinned revision")
+        if data["errors"] != []:
+            raise ValueError("measurement failed: " + "; ".join(data["errors"]))
+        if name == "base" and "baseline_gap" in pins:
+            if (
+                data["merge_base"] != sha
+                or data["baseline_gap"] != pins["baseline_gap"]
+                or name in data
+            ):
+                raise ValueError("baseline gap does not match pinned history")
+            return {}, {}
+        if not (evidence / "collection.log").stat().st_size:
+            raise ValueError("empty collection.log")
+        totals, counts = load_measurement(tree, evidence, sha)
+        side = {"sha": sha, "evidence": name, "totals": totals}
+        if data[name] != side or "baseline_gap" in data:
+            raise ValueError("side summary does not match verified evidence")
+        return side, counts
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return {"sha": sha, "evidence": name, "error": str(error)}, {}
+
+
 def run(args: argparse.Namespace) -> int:
     tree = Path(args.head_worktree).resolve()
     work = Path(args.workdir).resolve()
+    if args.side:
+        evidence = work / "evidence"
+        evidence.mkdir(parents=True)
+        payload = collect_side(args, tree, evidence)
+        (evidence / args.side).mkdir(exist_ok=True)
+    else:
+        payload = comparison(args, tree, work)
+    Path(args.out_json).write_text(
+        json.dumps(payload, indent=1) + "\n", encoding="utf-8"
+    )
+    for error in payload["errors"]:
+        print(f"[probe-ab] {error}", file=sys.stderr)
+    return int(bool(payload["errors"]))
+
+
+def comparison(args: argparse.Namespace, tree: Path, work: Path) -> dict[str, Any]:
     evidence = work / "evidence"
     base_tree = (
         Path(args.base_worktree).resolve() if args.base_worktree else work / "base"
     )
     payload: dict[str, Any] = {"errors": []}
+
+    def collect(source: Path, name: str, sha: str) -> tuple[dict[str, Any], LineCounts]:
+        if args.combine:
+            return read_side(source, evidence / name, sha, payload)
+        return measure(source, evidence / name, sha)
+
     try:
-        evidence.mkdir(parents=True)
+        evidence.mkdir(parents=True, exist_ok=args.combine)
         if not (tree / "libs/wing-probe/uv.lock").is_file():
             raise ValueError("head requires a standalone locked Probe project")
         head = git(
@@ -284,12 +376,7 @@ def run(args: argparse.Namespace) -> int:
             f"{args.head_ref}^{{commit}}",
         ).strip()
         payload["head_sha"] = head
-        if git(tree, "rev-parse", "HEAD").strip() != head or git(
-            tree, "status", "--porcelain"
-        ):
-            raise ValueError(
-                "Go probe A/B requires a clean worktree checked out at --head-ref"
-            )
+        check_tree(tree, head)
 
         base_counts = {}
         merge_base = None
@@ -309,6 +396,10 @@ def run(args: argparse.Namespace) -> int:
             gap = baseline_gap(tree, merge_base)
             if gap:
                 payload["baseline_gap"] = gap
+                if args.combine:
+                    status, _ = collect(tree, "base", merge_base)
+                    if error := status.get("error"):
+                        payload["errors"].append(f"base: {error}")
                 print(
                     f"[probe-ab] {merge_base}: {gap}, measuring head only", flush=True
                 )
@@ -317,14 +408,14 @@ def run(args: argparse.Namespace) -> int:
                     raise ValueError(f"base worktree path already exists: {base_tree}")
                 git(tree, "worktree", "add", "--detach", str(base_tree), merge_base)
                 try:
-                    payload["base"], base_counts = measure(
-                        base_tree, evidence / "base", merge_base
+                    payload["base"], base_counts = collect(
+                        base_tree, "base", merge_base
                     )
                 finally:
                     git(tree, "worktree", "remove", "--force", str(base_tree))
         except (OSError, ValueError) as error:
             payload["errors"].append(f"base worktree: {error}")
-        payload["head"], head_counts = measure(tree, evidence / "head", head)
+        payload["head"], head_counts = collect(tree, "head", head)
         for name in ("base", "head"):
             if error := payload.get(name, {}).get("error"):
                 payload["errors"].append(f"{name}: {error}")
@@ -334,16 +425,20 @@ def run(args: argparse.Namespace) -> int:
             )
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         payload["errors"].append(str(error))
-    Path(args.out_json).write_text(
-        json.dumps(payload, indent=1) + "\n", encoding="utf-8"
-    )
-    for error in payload["errors"]:
-        print(f"[probe-ab] {error}", file=sys.stderr)
-    return int(bool(payload["errors"]))
+    return payload
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--side", choices=("base", "head"), help="collect one pinned CI checkout"
+    )
+    mode.add_argument(
+        "--combine",
+        action="store_true",
+        help="verify and compare downloaded CI evidence",
+    )
     parser.add_argument("--base-ref", required=True, help="pinned PR target revision")
     parser.add_argument("--head-ref", default="HEAD")
     parser.add_argument("--head-worktree", type=Path, default=COLLECTOR.parents[2])
@@ -354,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
         "--workdir",
         type=Path,
         required=True,
-        help="fresh scratch and evidence directory",
+        help="fresh scratch directory, or downloaded evidence root for --combine",
     )
     parser.add_argument("--out-json", type=Path, required=True)
     return run(parser.parse_args(argv))

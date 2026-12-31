@@ -594,7 +594,8 @@ def test_workflow_dispatch_and_pr_routing() -> None:
     jobs = config["jobs"]
     assert "!github.event.pull_request.draft" in jobs["resolve"]["if"]
     assert config["permissions"] == {"contents": "read"}
-    assert all("permissions" not in jobs[job] for job in ("measure", "report"))
+    readers = ("base", "head", "selftest", "measure", "report")
+    assert all("permissions" not in jobs[job] for job in readers)
     assert jobs["publish"]["permissions"] == {
         "contents": "read",
         "pull-requests": "write",
@@ -615,17 +616,36 @@ def test_workflow_dispatch_and_pr_routing() -> None:
             ("astral-sh/setup-uv@", "enable-cache"),
             ("actions/setup-go@", "cache"),
         )
-        for step in jobs["measure"]["steps"]
+        for job in readers
+        for step in jobs[job]["steps"]
         if step.get("uses", "").startswith(prefix)
     ]
-    assert len(cache_inputs) == 2
+    assert len(cache_inputs) == 7
+    for name in ("base", "head"):
+        job = jobs[name]
+        assert job["needs"] == "resolve"
+        assert job["env"]["GO_PROBE_STRICT"] == "1"
+        assert job["env"]["PROBE_WORKERS"] == "8"
+        assert job["env"]["CARGO_INCREMENTAL"] == "0"
+        actions = {step.get("uses"): step for step in job["steps"]}
+        rust = actions["Swatinem/rust-cache@v2"]
+        assert rust["with"] == {
+            "shared-key": "probe-cli",
+            "workspaces": ". -> target",
+            "save-if": "false",
+        }
+        cache_inputs.append("${{ " + rust["if"] + " }}")
+        assert (
+            actions["astral-sh/setup-uv@v6"]["with"]["cache-dependency-glob"]
+            == "libs/wing-probe/uv.lock"
+        )
     node = """
     const {script, cases, group, cache, branches, conditions} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     const assert = require('node:assert/strict');
     const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
     const resolve = new AsyncFunction('context', 'core', 'github', script);
     const format = (pattern, number) => pattern.replace('{0}', number);
-    const compile = expression => new Function('github', 'inputs', 'needs', 'format',
+    const compile = expression => new Function('github', 'inputs', 'needs', 'format', 'hashFiles',
       'return (' + expression.split('${{')[1].split('}}')[0] + ')');
     const concurrency = compile(group);
     const enabled = (job, needs) => new Function('needs', 'always', 'cancelled',
@@ -657,12 +677,12 @@ def test_workflow_dispatch_and_pr_routing() -> None:
           action === 'edited' && !retarget ? 'ignored-run' : dispatch ? '42' : 42);
         if (outputs.pr_number) {
           const needs = {resolve: {outputs}, report: {outputs: {body_id: '123'}}};
-          assert.equal(enabled('measure', needs), true);
+          for (const job of ['base','head','selftest','measure']) assert.equal(enabled(job, needs), true);
           assert.equal(enabled('report', needs), true);
           assert.equal(enabled('publish', needs), trusted && !fork, `${eventName} ${target} fork=${fork}`);
           needs.report.outputs.body_id = '';
           assert.equal(enabled('publish', needs), false);
-          for (const expression of cache) assert.equal(compile(expression)(gh, {}, needs, format), !fork);
+          for (const expression of cache) assert.equal(compile(expression)(gh, {}, needs, format, () => 'digest'), !fork);
           for (const change of [{head: {...pr.head, sha: 'HEAD'}},
                                  {base: {...pr.base, repo: {full_name: 'other/repo'}}}]) {
             const bad = {...pr, ...change};
@@ -698,7 +718,7 @@ def test_workflow_dispatch_and_pr_routing() -> None:
                 "cache": cache_inputs,
                 "branches": branches,
                 "conditions": {
-                    name: jobs[name]["if"] for name in ("measure", "report", "publish")
+                    name: jobs[name]["if"] for name in (*readers, "publish")
                 },
             }
         ),
@@ -706,7 +726,6 @@ def test_workflow_dispatch_and_pr_routing() -> None:
         check=True,
     )
 
-    assert jobs["measure"]["env"]["GO_PROBE_STRICT"] == "1"
     for job in jobs.values():
         for step in job["steps"]:
             if "run" in step:
@@ -854,36 +873,110 @@ def test_publish_rechecks_live_pr_before_using_sticky_client() -> None:
     )
 
 
+def test_workflow_artifact_contract() -> None:
+    jobs = workflow_config()["jobs"]
+    for name in ("base", "head"):
+        job = jobs[name]
+        upload = job["steps"][-1]
+        assert upload["uses"] == "actions/upload-artifact@v4"
+        assert "always()" in upload["if"] and "!cancelled()" in upload["if"]
+        assert (
+            upload["with"]["name"]
+            == "probe-coverage-${{ github.job }}-attempt-${{ github.run_attempt }}"
+        )
+        assert (
+            job["outputs"]["artifact_id"] == "${{ steps.upload.outputs.artifact-id }}"
+        )
+        assert set(Path(line).name for line in upload["with"]["path"].splitlines()) == {
+            "side.json",
+            ab.PROFILE,
+            ab.EXECUTION,
+            "collection.log",
+        }
+    assert set(jobs["measure"]["needs"]) == {"resolve", "selftest", "base", "head"}
+    assert "always()" in jobs["measure"]["if"]
+    downloads = [
+        step
+        for step in jobs["measure"]["steps"]
+        if step.get("uses") == "actions/download-artifact@v4"
+    ]
+    assert len(downloads) == 2
+    for step, side in zip(downloads, ("base", "head"), strict=True):
+        assert (
+            "always()" in step["if"]
+            and f"needs.{side}.outputs.artifact_id != ''" in step["if"]
+        )
+        assert step["with"] == {
+            "artifact-ids": "${{ needs." + side + ".outputs.artifact_id }}",
+            "path": f"ab/evidence/{side}",
+            "merge-multiple": "true",
+        }
+    propagate = jobs["measure"]["steps"][-2]
+    assert "always()" in propagate["if"] and "exit 1" in propagate["run"]
+    for name in ("base", "head", "selftest"):
+        assert f"needs.{name}.result != 'success'" in propagate["if"]
+    upload = jobs["measure"]["steps"][-1]
+    assert "always()" in upload["if"] and "github.run_attempt" in upload["with"]["name"]
+    assert upload["with"]["path"].splitlines() == [
+        "ab/probe-coverage-ab.json",
+        "ab/evidence/*/coverage-go.out",
+        "ab/evidence/*/probe-go-execution.json",
+        "ab/evidence/*/collection.log",
+    ]
+
+
+def archive_comparison(
+    scratch: Path, artifacts: Path, patterns: list[str], reason: str, fail: str
+) -> None:
+    for pattern in patterns:
+        for source in scratch.glob(pattern):
+            dest = artifacts / source.relative_to(scratch / "ab")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
+    for side in ("base", "head"):
+        files = artifacts / "evidence" / side
+        if reason and side == "base":
+            assert not files.exists()
+            continue
+        expected = {ab.EXECUTION, "collection.log"}
+        if fail != side:
+            expected.add(ab.PROFILE)
+        assert {f.name for f in files.iterdir()} == expected
+
+
 def test_workflow_measures_each_tree_and_preserves_failures(tmp_path: Path) -> None:
     jobs = workflow_config()["jobs"]
-    job = jobs["measure"]
-    checkout, tools_checkout = [
-        step for step in job["steps"] if step.get("uses") == "actions/checkout@v4"
-    ]
-    assert checkout["with"]["ref"] == "${{ needs.resolve.outputs.head_sha }}"
-    assert checkout["with"]["fetch-depth"] == "0"
-    assert tools_checkout["with"]["ref"] == "${{ github.workflow_sha }}"
-    head_path = checkout["with"]["path"]
-    tools_path = tools_checkout["with"]["path"]
-    assert head_path != tools_path
-    assert job["defaults"]["run"]["working-directory"] == head_path
-    selftest = next(
+    for name in ("base", "head", "measure"):
+        tools_checkout, checkout = [
+            step["with"]
+            for step in jobs[name]["steps"]
+            if step.get("uses") == "actions/checkout@v4"
+        ]
+        assert checkout["ref"] == "${{ needs.resolve.outputs.head_sha }}"
+        assert checkout["fetch-depth"] == "0"
+        assert tools_checkout["ref"] == "${{ github.workflow_sha }}"
+        assert checkout.get("path", ".") == ("head" if name == "measure" else ".")
+        assert tools_checkout["path"] == "tools"
+    assert jobs["head"]["steps"] == jobs["base"]["steps"]
+    assert jobs["head"]["env"] == jobs["base"]["env"]
+    steps = {step.get("name"): step for step in jobs["base"]["steps"]}
+    detach = steps["Checkout merge-base"]
+    assert detach["if"] == "github.job == 'base'"
+    measure = steps["Measure pinned Go coverage"]
+    assert measure["env"]["SIDE"] == "${{ github.job }}"
+    assert jobs["selftest"]["steps"][0]["with"]["ref"] == "${{ github.workflow_sha }}"
+    selftest = jobs["selftest"]["steps"][-1]
+    combine = next(
         step
-        for step in job["steps"]
-        if step.get("name", "").startswith("Selftests (strict Go")
-    )
-    assert selftest["working-directory"] == tools_path
-    measure = next(
-        step
-        for step in job["steps"]
-        if step.get("name") == "Measure pinned Go coverage"
+        for step in jobs["measure"]["steps"]
+        if step.get("name") == "Verify and compare pinned evidence"
     )
     compose = next(
         step
         for step in jobs["report"]["steps"]
         if step.get("name") == "Compose the comment body"
     )
-    repo = git_fixture(tmp_path / head_path)
+    repo = git_fixture(tmp_path / "head")
     legacy = repo / "scripts/ci"
     legacy.mkdir(parents=True)
     (legacy / "probe_coverage_ab.py").write_text(
@@ -906,7 +999,10 @@ def test_workflow_measures_each_tree_and_preserves_failures(tmp_path: Path) -> N
     main.write_text(SOURCE.replace("os.Exit(75)", "os.Exit(76)"))
     head = commit(repo, "new gateway")
 
-    tools = tmp_path / tools_path
+    target_tip = ab.git(
+        repo, "commit-tree", f"{base}^{{tree}}", "-p", base, "-m", "target tip"
+    ).strip()
+    tools = tmp_path / "tools"
     scripts = tools / "scripts/ci"
     shutil.copytree(
         Path(__file__).resolve().parent,
@@ -931,11 +1027,11 @@ from pathlib import Path
 if sys.argv[1:3] == ['-m', 'pytest']:
     assert Path('scripts/ci/go_probe_coverage_selftest.py').is_file()
     sys.exit(0)
-assert Path(sys.argv[1]) == Path(os.environ['GITHUB_WORKSPACE']) / 'tools/scripts/ci/go_probe.py'
+assert Path(sys.argv[1]) == Path(os.environ['RUNNER_TEMP']) / 'tools/scripts/ci/go_probe.py'
 assert sys.argv[2:4] == ['--tree', str(Path.cwd())]
 assert os.environ['WING_BIN'] == str(Path.cwd() / 'target/debug/wing')
 assert os.environ['GO_PROBE_STRICT'] == '1'
-assert sys.argv[-4:] == ['--dist', 'loadfile', '-n', '2']
+assert sys.argv[-4:] == ['--dist', 'loadfile', '-n', os.environ['PROBE_WORKERS']]
 binary = sys.argv[sys.argv.index('--binary') + 1]
 report = Path(sys.argv[sys.argv.index('--execution-report') + 1])
 root = Path(sys.argv[sys.argv.index('--coverage-dir') + 1])
@@ -957,21 +1053,22 @@ sys.exit(status)
     env = dict(
         os.environ,
         PATH=f"{tmp_path}:{os.environ['PATH']}",
-        GITHUB_WORKSPACE=str(tmp_path),
+        RUNNER_TEMP=str(tmp_path),
         HEAD_SHA=head,
         SYNC_LOG=str(sync),
         TMPDIR=str(tmp_path),
-        PROBE_WORKERS="2",
+        PROBE_WORKERS=jobs["head"]["env"]["PROBE_WORKERS"],
         TEST_DRIVER=str(driver),
         DOWNLOAD_RESULT="success",
         RUN_URL="https://example.invalid/run/1",
     )
     subprocess.run(["bash", "-c", selftest["run"]], cwd=tools, env=env, check=True)
     for name, target, reason, fail in (
-        ("both", base, "", ""),
+        ("both", target_tip, "", ""),
         ("none", no_go, "没有 Go 网关", ""),
         ("old", old, "旧探针环境", ""),
         ("error", no_go, "没有 Go 网关", "head"),
+        ("failed-base", target_tip, "", "base"),
     ):
         scratch = tmp_path / name
         scratch.mkdir()
@@ -979,32 +1076,65 @@ sys.exit(status)
         run_env = dict(
             env,
             BASE_SHA=target,
-            SCRATCH=str(scratch),
             FAIL_SIDE=fail,
             MEASURE_RESULT="failure" if fail else "success",
         )
-        result = subprocess.run(["bash", "-c", measure["run"]], cwd=repo, env=run_env)
+        (scratch / "tools").symlink_to(tools)
+        (scratch / "head").symlink_to(repo)
+        for side in ("base", "head"):
+            checkout_tree = scratch / f"runner-{side}"
+            ab.git(repo, "worktree", "add", "--detach", str(checkout_tree), head)
+            side_env = dict(
+                run_env,
+                SIDE=side,
+                SCRATCH=str(scratch / f"scratch-{side}"),
+            )
+            if side == "base":
+                subprocess.run(
+                    ["bash", "-c", detach["run"]],
+                    cwd=checkout_tree,
+                    env=side_env,
+                    check=True,
+                )
+            result = subprocess.run(
+                ["bash", "-c", measure["run"]], cwd=checkout_tree, env=side_env
+            )
+            assert result.returncode == int(fail == side)
+            assert ab.git(checkout_tree, "status", "--porcelain") == ""
+            shutil.copytree(
+                Path(side_env["SCRATCH"]) / "ab/evidence" / side,
+                evidence / "evidence" / side,
+                ignore=shutil.ignore_patterns("go-probe-*"),
+            )
+        result = subprocess.run(
+            ["bash", "-c", combine["run"]], cwd=scratch, env=run_env
+        )
         assert result.returncode == int(bool(fail))
         payload = evidence / "probe-coverage-ab.json"
         data = json.loads(payload.read_text())
-        assert data["merge_base"] == target
+        assert data["target_sha"] == target
+        assert data["merge_base"] == (base if target == target_tip else target)
         assert data["head_sha"] == data["head"]["sha"] == head
         head_report = json.loads(
             (evidence / "evidence/head" / ab.EXECUTION).read_text()
         )
+        assert bool(data["errors"]) == bool(fail)
         if fail:
-            assert head_report["pytest_exit"] == 9
-            assert "exited 9" in data["errors"][0] and "totals" not in data["head"]
-            assert (
-                "exit status 9"
-                in (evidence / "evidence/head/collection.log").read_text()
-            )
-        else:
-            assert not data["errors"] and data["head"]["totals"]["covered"] > 0
+            failed = evidence / "evidence" / fail
+            assert json.loads((failed / ab.EXECUTION).read_text())["pytest_exit"] == 9
+            assert "exited 9" in data["errors"][0] and "totals" not in data[fail]
+            assert "exit status 9" in (failed / "collection.log").read_text()
+        if fail != "head":
+            assert data["head"]["totals"]["covered"] > 0
             assert head_report["coverage"]["commit"] == head
         if reason:
             assert not {"base", "patch", "changes"}.intersection(data)
-            assert not (evidence / "evidence/base").exists()
+            assert [file.name for file in (evidence / "evidence/base").iterdir()] == [
+                "side.json"
+            ]
+        elif fail == "base":
+            assert data["patch"]["covered"] == data["patch"]["total"] == 1
+            assert "changes" not in data
         else:
             assert data["base"]["sha"] == base
             assert data["base"]["totals"]["covered"] > 0
@@ -1018,20 +1148,26 @@ sys.exit(status)
                 != head_report["coverage"]["binary_sha256"]
             )
         artifacts = tools / "artifacts"
-        artifacts.mkdir(exist_ok=True)
-        shutil.copyfile(payload, artifacts / payload.name)
+        patterns = jobs["measure"]["steps"][-1]["with"]["path"].splitlines()
+        archive_comparison(scratch, artifacts, patterns, reason, fail)
         result = subprocess.run(["bash", "-c", compose["run"]], cwd=tools, env=run_env)
         assert result.returncode == int(bool(fail))
         body = (tools / "comment.md").read_text()
         assert ("无可比基线" in body) == bool(reason)
         assert reason in body and ("增量（集成" in body) == (not reason)
         assert ("❌" in body) == bool(fail)
-        if not fail:
+        if fail != "head":
             assert f"{data['head']['totals']['covered']} / " in body
+        shutil.rmtree(artifacts)
     assert sync.read_text().splitlines() == [
         str(tools),
-        str(tmp_path / "both/ab/base"),
-        *([str(repo)] * 4),
+        str(tmp_path / "both/runner-base"),
+        *(
+            str(tmp_path / name / "runner-head")
+            for name in ("both", "none", "old", "error")
+        ),
+        str(tmp_path / "failed-base/runner-base"),
+        str(tmp_path / "failed-base/runner-head"),
     ]
     assert ab.git(repo, "status", "--porcelain") == ""
     assert (
@@ -1048,3 +1184,74 @@ sys.exit(status)
         == 1
     )
     assert "与事件提交不一致" in (tmp_path / "stale.md").read_text()
+
+    work = tmp_path / "both/ab"
+    local = tmp_path / "local.json"
+    subprocess.run(
+        [
+            sys.executable,
+            scripts / "probe_coverage_ab.py",
+            "--base-ref",
+            target_tip,
+            "--head-ref",
+            head,
+            "--head-worktree",
+            repo,
+            "--workdir",
+            tmp_path / "local",
+            "--out-json",
+            local,
+        ],
+        env=dict(env, PROBE_WORKERS="2"),
+        check=True,
+    )
+    assert local.read_bytes() == (work / "probe-coverage-ab.json").read_bytes()
+    assert_rejects_damaged_evidence(repo, work, target_tip, base, head)
+
+
+def assert_rejects_damaged_evidence(
+    repo: Path, work: Path, target_tip: str, base: str, head: str
+) -> None:
+    payload = work / "probe-coverage-ab.json"
+    original = json.loads(payload.read_text())
+    for side, filename, change, message in (
+        ("base", "side.json", None, "side.json"),
+        ("head", "side.json", head, "head_sha"),
+        ("base", "side.json", target_tip, "target_sha"),
+        ("base", "side.json", base, "summary"),
+        ("head", ab.EXECUTION, head, "built from"),
+        ("base", ab.PROFILE, "atomic", "atomic"),
+        ("base", "collection.log", None, "collection.log"),
+        ("base", ab.EXECUTION, "profile_sha256", "invalid"),
+    ):
+        path = work / "evidence" / side / filename
+        raw = path.read_text()
+        if change:
+            assert change in raw
+            path.write_text(raw.replace(change, "f" * len(change)))
+        else:
+            path.unlink()
+        assert (
+            ab.main(
+                [
+                    "--combine",
+                    "--base-ref",
+                    target_tip,
+                    "--head-ref",
+                    head,
+                    "--head-worktree",
+                    str(repo),
+                    "--workdir",
+                    str(work),
+                    "--out-json",
+                    str(payload),
+                ]
+            )
+            == 1
+        )
+        partial = json.loads(payload.read_text())
+        other = "head" if side == "base" else "base"
+        assert message in partial[side]["error"]
+        assert partial[other] == original[other]
+        assert "changes" not in partial and ("patch" in partial) == (side == "base")
+        path.write_text(raw)
