@@ -112,9 +112,30 @@ sed 's/sha256/other/g' mirror.pypi > mirrorbad.pypi
 cd ..
 
 root="$work/home/wing's [test]"
-run_install() {
+invoke_installer() {
+    interpreter=$1
+    shift
     cat "$installer" | env -i PATH="$work/tools" CASE="$case_name" HOME="$work/home" WING_HOME="$root" \
-        WING_SESSIONS_PATH="$work/sessions" "$@" "$work/tools/sh" -s -- ${version+"$version"} > output 2>&1
+        WING_SESSIONS_PATH="$work/sessions" "$@" "$interpreter" -s -- ${version+"$version"}
+}
+run_install() {
+    invoke_installer "$work/tools/sh" "$@" > output 2>&1
+}
+reject_early() {
+    case_name=$1
+    for shell in sh bash; do
+        command -v "$shell" >/dev/null || continue
+        status=0
+        invoke_installer "$(command -v "$shell")" ${3+"$3"} > stdout 2> output || status=$?
+        # A premature EXIT trap can add a nounset diagnostic even when the shell preserves exit 1.
+        if [ "$status" -ne 1 ] || [ -s stdout ] || [ "$(wc -l < output)" -ne 1 ] ||
+            ! grep -Fq "Wing install failed: $2" output || [ -e home/requests ]; then
+            printf 'Unexpected rejection for %s under %s (exit %s)\n' "$case_name" "$shell" "$status" >&2
+            cat stdout >&2
+            exit 1
+        fi
+        printf 'ok - rejected %s before download (%s)\n' "$case_name" "$shell"
+    done
 }
 reject() {
     case_name=$1
@@ -125,29 +146,33 @@ reject() {
 clean() {
     [ ! -d "$root/bin" ] || [ -z "$(ls -A "$root/bin")" ]
 }
-reject arm Unsupported
-reject musl glibc
-reject old glibc
-reject macold macOS
-reject override WING_GATEWAY_CMD WING_GATEWAY_CMD=
+reject_early arm 'Unsupported Linux arm64'
+reject_early musl 'Linux requires glibc 2.28+'
+reject_early old 'Linux requires glibc 2.28+'
+reject_early macold 'macOS 13+ required'
+reject_early override 'WING_GATEWAY_CMD is set' WING_GATEWAY_CMD=
+reject_early relative 'Set WING_HOME to an absolute path' WING_HOME=relative
 version=readme-assets
-reject pin 'Expected a version'
+reject_early pin 'Expected a version'
 unset version
 printf '#!/bin/sh\nexit 1\n' > tools/wing
 chmod +x tools/wing
-reject existing 'on PATH'
+reject_early existing "Found $work/tools/wing on PATH"
 rm tools/wing
-mkdir -p "$root/bin" "$root/core" sessions
+mkdir -p "$root/core" sessions
+ln -s core "$root/bin"
+reject_early linked_bin "Refusing to install through a symlink at $root/bin"
+rm "$root/bin"
+mkdir "$root/bin"
 printf 'keep' > "$root/core/config.yaml"
 printf 'original' > "$root/bin/wing-gateway"
-reject gateway 'Already exists'
+reject_early gateway "Already exists: $root/bin/wing-gateway"
 [ "$(cat "$root/bin/wing-gateway")" = original ]
 rm "$root/bin/wing-gateway"
 ln -s missing "$root/bin/wing"
-reject symlink 'Already exists'
+reject_early symlink "Already exists: $root/bin/wing"
 [ -L "$root/bin/wing" ]
 rm "$root/bin/wing"
-[ ! -e home/requests ]
 for bad in preview draft assets mixed digest duplicate missing; do
     reject "$bad" 'Invalid GitHub release metadata'
     clean
@@ -183,7 +208,8 @@ grep -Fq 'Installed Wing 0.12.0' output
 sed -n '/^  export PATH=/p' output > path.sh
 printf 'command -v wing\n' >> path.sh
 [ "$(env -i PATH=/usr/bin:/bin sh path.sh)" = "$root/bin/wing" ]
-reject reinstall 'Already exists'
+rm home/requests
+reject_early reinstall "Already exists: $root/bin/wing"
 [ "$("$root/bin/wing")" = wing ]
 printf 'ok - Linux latest, quoted PATH and preserved YAML\n'
 case_name=mac
