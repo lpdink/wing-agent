@@ -48,6 +48,7 @@ def _profile(repo: Path, path: Path) -> str:
             "gateway",
             "test",
             "-mod=readonly",
+            "-count=1",
             f"-coverprofile={path}",
             "./...",
         ),

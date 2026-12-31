@@ -21,8 +21,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx
 from wing_sdk.http_client import GatewayClient
+
+from wing_probe._http import local_client
 
 #: 原始响应文本的保留上限（解析后的 JSON 全量保留；原始文本只为诊断畸形 body）。
 HTTP_TEXT_LIMIT = 8 * 1024
@@ -118,7 +119,7 @@ class DriverHttp(GatewayClient):
         http.last_call(path="/api/session/create").status == 200
 
     **与 ``wing_sdk`` 的耦合**：留档完全依赖上游把出网收敛到 ``_post`` / ``_get``
-    这两个**私有**方法上（本类只覆盖它们）。上游若改名 / 改调用点，留档会**静默
+    这两个**私有**方法上。上游若改名 / 改调用点，留档会**静默
     全空**（`http.calls` 一直是 `[]`），断言"网关回了什么"的场景随之失真。
     这不是注释能守住的，由装配层自测兜住：``tests/test_driver_transport.py`` 用桩网关
     调用**公开**方法（``health()`` 等）并断言首个调用确实被留档——上游改缝即红。
@@ -135,15 +136,12 @@ class DriverHttp(GatewayClient):
         max_calls: int = 2000,
         text_limit: int = HTTP_TEXT_LIMIT,
     ) -> None:
-        super().__init__(gateway_url, api_key=api_key)
-        # 只连 loopback：重建 client 以关闭环境 / 系统代理信任——httpx 的 `get_environment_proxies()` 读
-        # `urllib.request.getproxies()`，macOS 系统代理（scutil）会被继承，连 127.0.0.1 都送进代理（health 假红）。
-        # GatewayClient 不暴露 trust_env 透传，所以替换实例；被丢弃的 client 未发出过请求，无需收尾。
-        self._client = httpx.AsyncClient(
+        # GatewayClient 不支持注入 transport。与 SDK 对齐 URL 和鉴权，避免构造后丢弃一个读环境代理的 client。
+        self.gateway_url = gateway_url.rstrip("/")
+        self._client = local_client(
             base_url=self.gateway_url,
-            headers=dict(self._client.headers),
-            timeout=httpx.Timeout(timeout),
-            trust_env=False,
+            headers={"Authorization": f"Bearer {api_key}"} if api_key else None,
+            timeout=timeout,
         )
         self._clock = clock
         self._started_at = clock() if started_at is None else started_at

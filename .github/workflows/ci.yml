@@ -43,12 +43,18 @@ jobs:
 
       - uses: astral-sh/setup-uv@v6
         with:
-          enable-cache: true
+          enable-cache: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id }}
+          save-cache: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
           cache-dependency-glob: libs/wing-probe/uv.lock
 
       - name: Install SDK and test dependencies
         run: |
-          command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+          # Refresh the runner's package lists only if the preloaded index fails.
+          if ! command -v rg && ! sudo apt-get install -y ripgrep; then
+            sudo apt-get update
+            sudo apt-get install -y ripgrep
+          fi
+          rg --version
           uv sync --project libs/wing-probe --locked
 
       - name: Static checks and script selftests
@@ -67,50 +73,71 @@ jobs:
         run: python3 scripts/ci/patch_coverage.py --selftest
 
   # ── Rust: format + clippy + test (with a coverage gate) ──────
-  rust-check:
-    outputs:
-      artifact_id: ${{ steps.upload_rust.outputs.artifact-id }}
-    name: Rust Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+  # 普通构建和插桩构建分别缓存依赖。stable 上 doctests 仍用普通构建。
+  rust-static:
+    name: Rust lint and doctests${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
     if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     env:
-      # 每次都是干净 checkout，增量产物不会跨 run 复用（rust-cache 存缓存前会丢掉
-      # incremental 目录），开着只是白付构建时间与缓存体积。cargo 在 CI 环境下本就
-      # 不传 -C incremental，这里显式写死，免得依赖那条环境检测。
       CARGO_INCREMENTAL: "0"
-
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
+        id: checkout
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
+
+      - name: Cargo fmt and clippy (all targets)
+        run: make check-rust
+
+      - name: Cargo doctests
+        run: cargo test --workspace --doc
+
+  rust-coverage:
+    name: Rust coverage${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+      artifact_id: ${{ steps.upload_rust.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          # llvm-tools-preview 是 cargo-llvm-cov 的运行时依赖（llvm-profdata / llvm-cov）。
-          components: rustfmt, clippy, llvm-tools-preview
+          components: llvm-tools-preview
 
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
 
-      - name: Cargo fmt and clippy (all targets)
-        run: make check-rust
-
-      # 与本地默认命令不同：这里必须用插桩构建，覆盖率产物供增量门禁与评论复用。
-      # 插桩构建落在 target/llvm-cov-target/（独立于普通构建产物，互不失效）。
       - name: Cargo test (instrumented)
-        run: make test-rust-cov
+        run: make test-rust-instrumented
 
-      # 覆盖率产物（供 coverage-report job 渲染 PR 评论）：测试挂掉时也要导。
-      # 只读既有 profraw 生成报告，不重跑测试；--summary-only 去掉 segments 明细
-      # （16MB → 91KB，评论只需要 totals 与每文件 summary）。
+      # 即使测试失败也从本轮 profraw 导出评论摘要与增量门禁所需的逐行数据。
       - name: Export coverage JSON
         if: always()
         run: cargo llvm-cov report --json --summary-only --output-path coverage-rust.json
@@ -135,32 +162,70 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  go-check:
-    name: Go Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+  # 保留 required check 和评论接口。任一路失败仍要透传本轮已有的报告。
+  rust-check:
+    name: Rust Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    needs: [rust-static, rust-coverage]
+    if: always() && (github.event.action != 'edited' || github.event.changes.base.ref.from)
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ needs.rust-coverage.outputs.artifact_id }}
+    steps:
+      - name: Require both Rust jobs on the same revision
+        env:
+          STATIC_RESULT: ${{ needs.rust-static.result }}
+          COVERAGE_RESULT: ${{ needs.rust-coverage.result }}
+          STATIC_SHA: ${{ needs.rust-static.outputs.sha }}
+          COVERAGE_SHA: ${{ needs.rust-coverage.outputs.sha }}
+        run: |
+          echo "Rust lint and doctests $STATIC_RESULT ($STATIC_SHA)"
+          echo "Rust coverage $COVERAGE_RESULT ($COVERAGE_SHA)"
+          test "$STATIC_RESULT" = success
+          test "$COVERAGE_RESULT" = success
+          test -n "$STATIC_SHA"
+          test "$STATIC_SHA" = "$COVERAGE_SHA"
+
+  go-static:
+    name: Go Static${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
     if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     outputs:
-      unit_result: ${{ steps.go_unit.outcome }}
-      gate_result: ${{ steps.go_patch.outcome }}
-      merge_base: ${{ steps.go_revisions.outputs.merge_base }}
-      patch_artifact_id: ${{ steps.upload_go_patch.outputs.artifact-id }}
-      totals_artifact_id: ${{ steps.upload_go_totals.outputs.artifact-id }}
+      sha: ${{ steps.checkout.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - &go-checkout
+        uses: actions/checkout@v4
+        id: checkout
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@v6
+      - &go-toolchain
+        uses: actions/setup-go@v6
+        id: go
         with:
           go-version-file: gateway/go.mod
-          cache-dependency-path: gateway/go.sum
+          cache: false
 
-      - name: Prepare Go test dependencies
+      # setup-go 按依赖文件生成不可变键。分开保存 race、跨编译和覆盖率构建，避免与 Probe 抢写。
+      - &go-cache
+        uses: actions/cache/restore@v5
+        id: go-cache
+        with:
+          path: &go-cache-path |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('gateway/go.mod', 'gateway/go.sum') }}
+
+      - &go-dependencies
+        name: Prepare Go test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep build-essential
+          if ! command -v rg || ! command -v gcc || ! command -v make; then
+            if ! sudo apt-get install -y ripgrep build-essential; then
+              sudo apt-get update
+              sudo apt-get install -y ripgrep build-essential
+            fi
+          fi
           go -C gateway mod download
           git diff --exit-code -- gateway/go.mod gateway/go.sum
 
@@ -169,19 +234,6 @@ jobs:
 
       - name: Cross-compile Go gateway for macOS arm64
         run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go -C gateway build -mod=readonly ./...
-
-      - name: Go patch coverage selftest
-        run: python3 scripts/ci/patch_coverage.py --selftest-go
-
-      - name: Go unit coverage report selftest
-        run: python3 scripts/ci/patch_coverage_go_report_test.py
-
-      - name: Go unit tests with coverage
-        id: go_unit
-        run: make test-go-cov GO_TEST_ARGS=-count=1
-
-      - name: Go race detector
-        run: make test-go-race GO_TEST_ARGS=-count=1
 
       - name: Smoke test Go benchmarks on production changes
         id: go_bench
@@ -219,6 +271,59 @@ jobs:
             target/go/bench-go-meta.txt
           if-no-files-found: error
           retention-days: 30
+
+      - &save-go-cache
+        uses: actions/cache/save@v5
+        if: >-
+          github.event_name == 'push' && github.ref_name == github.event.repository.default_branch &&
+          steps.go-cache.outputs.cache-primary-key && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-path
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+
+  go-race:
+    name: Go Race${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+    steps:
+      - *go-checkout
+      - *go-toolchain
+      - *go-cache
+      - *go-dependencies
+
+      - name: Go race detector
+        run: make test-go-race GO_TEST_ARGS=-count=1
+
+      - *save-go-cache
+
+  go-coverage:
+    name: Go Coverage${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+      unit_result: ${{ steps.go_unit.outcome }}
+      gate_result: ${{ steps.go_patch.outcome }}
+      merge_base: ${{ steps.go_revisions.outputs.merge_base }}
+      patch_artifact_id: ${{ steps.upload_go_patch.outputs.artifact-id }}
+      totals_artifact_id: ${{ steps.upload_go_totals.outputs.artifact-id }}
+    steps:
+      - *go-checkout
+      - *go-toolchain
+      - *go-cache
+      - *go-dependencies
+
+      - name: Go patch coverage selftest
+        run: python3 scripts/ci/patch_coverage.py --selftest-go
+
+      - name: Go unit coverage report selftest
+        run: python3 scripts/ci/patch_coverage_go_report_test.py
+
+      - name: Go unit tests with coverage
+        id: go_unit
+        run: make test-go-cov GO_TEST_ARGS=-count=1
 
       - name: Patch coverage gate (Go)
         id: go_patch
@@ -290,12 +395,48 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - *save-go-cache
+
+  # 保留 required check 和 coverage-report 的接口。即使上游失败也要转发已生成的报告。
+  go-check:
+    name: Go Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    needs: [go-static, go-race, go-coverage]
+    if: always() && (github.event.action != 'edited' || github.event.changes.base.ref.from)
+    runs-on: ubuntu-latest
+    outputs:
+      unit_result: ${{ needs.go-coverage.outputs.unit_result }}
+      gate_result: ${{ needs.go-coverage.outputs.gate_result }}
+      merge_base: ${{ needs.go-coverage.outputs.merge_base }}
+      patch_artifact_id: ${{ needs.go-coverage.outputs.patch_artifact_id }}
+      totals_artifact_id: ${{ needs.go-coverage.outputs.totals_artifact_id }}
+    steps:
+      - name: Require every Go job to succeed on the same revision
+        env:
+          STATIC: ${{ needs.go-static.result }}
+          RACE: ${{ needs.go-race.result }}
+          COVERAGE: ${{ needs.go-coverage.result }}
+          STATIC_SHA: ${{ needs.go-static.outputs.sha }}
+          RACE_SHA: ${{ needs.go-race.outputs.sha }}
+          COVERAGE_SHA: ${{ needs.go-coverage.outputs.sha }}
+        run: |
+          echo "Go Static $STATIC ($STATIC_SHA)"
+          echo "Go Race $RACE ($RACE_SHA)"
+          echo "Go Coverage $COVERAGE ($COVERAGE_SHA)"
+          echo "See Go Coverage for patch, merge-base and unit totals logs."
+          [[ "$STATIC" == success && "$RACE" == success && "$COVERAGE" == success ]]
+          test -n "$STATIC_SHA"
+          test "$STATIC_SHA" = "$RACE_SHA"
+          test "$STATIC_SHA" = "$COVERAGE_SHA"
+
   probe-check:
     name: Probe Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
     if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     env:
       UV_NO_SYNC: "1"
+      PROBE_WORKERS: "8"
+      CARGO_INCREMENTAL: "0"
+      READ_DEP_CACHE: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -303,20 +444,42 @@ jobs:
           persist-credentials: false
 
       - uses: actions/setup-go@v6
+        id: go
         with:
           go-version-file: gateway/go.mod
-          cache-dependency-path: gateway/go.sum
+          cache: false
+
+      # The -trimpath build needs its own cache. Separate restore and save so PR misses stay read-only.
+      - uses: actions/cache/restore@v5
+        id: probe-go
+        if: env.READ_DEP_CACHE == 'true'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: probe-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('gateway/go.mod', 'gateway/go.sum') }}
 
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        if: env.READ_DEP_CACHE == 'true'
+        with:
+          shared-key: probe-cli
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
+
       - uses: astral-sh/setup-uv@v6
         with:
-          enable-cache: true
+          enable-cache: ${{ env.READ_DEP_CACHE }}
+          save-cache: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
           cache-dependency-glob: libs/wing-probe/uv.lock
 
       - name: Install dependencies
         run: |
+          if ! command -v rg && ! sudo apt-get install -y ripgrep; then
+            sudo apt-get update
+            sudo apt-get install -y ripgrep
+          fi
+          rg --version
           uv sync --project libs/wing-probe --locked
-          command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
 
       - name: Go probe scenarios with execution verification
         run: make test-probe GO_PROBE_STRICT=1
@@ -330,6 +493,20 @@ jobs:
           path: target/go/probe-go-execution.json
           if-no-files-found: error
           retention-days: 14
+
+      - name: Keep the gateway and execution report outside the Rust cache
+        if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+        run: mv target/go "$RUNNER_TEMP/probe-go"
+
+      - uses: actions/cache/save@v5
+        if: >-
+          github.event_name == 'push' && github.ref_name == github.event.repository.default_branch &&
+          steps.probe-go.outputs.cache-primary-key && steps.probe-go.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ steps.probe-go.outputs.cache-primary-key }}
 
   # The target commit may predate Go reporting. Execute the tested renderer only in this read-only job.
   coverage-report:

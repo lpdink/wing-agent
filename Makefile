@@ -184,15 +184,15 @@ test-rust:
 	$(PYTHON) scripts/test_rust_parallel.py $(RUST_TEST_ARGS)
 
 # Rust 测试（插桩构建；覆盖率产物供上面的增量门禁与 PR 评论复用）。
-# 本地只在需要复现覆盖率问题时才跑；CI 的 rust-check job 走这条。
+# 本地复现覆盖率问题时连同 doctests 一起跑。CI 将普通构建的 doctests 放在 rust-static。
 #
 # - cargo-llvm-cov 是 cargo 子命令、不在 Cargo.toml 依赖里：缺失时硬失败 + 安装指引，
 #   不静默退化成裸 `cargo test` —— 那样「跑过了」而门禁没有数据。
 # - doctests 单独一条：cargo-llvm-cov 的 --doctests 依赖 nightly 的 -Z unstable-options，
 #   stable 上不可用；分开跑保持与 `cargo test` 相同的目标覆盖面。
-# - 插桩构建（RUSTFLAGS 带 -C instrument-coverage）与普通构建在 target 里是两套产物：
-#   刚跑过裸 `cargo test` 再跑本命令会整树重编译（反之亦然）。
-test-rust-cov:
+# - 插桩构建在 target/llvm-cov-target/，与普通构建各自复用依赖。
+.PHONY: test-rust-instrumented require-llvm-cov
+require-llvm-cov:
 	@command -v cargo-llvm-cov >/dev/null 2>&1 || { \
 		echo "❌ cargo-llvm-cov not found — the Rust coverage tooling needs it."; \
 		echo "   Install:"; \
@@ -200,8 +200,15 @@ test-rust-cov:
 		echo "     rustup component add llvm-tools-preview"; \
 		exit 1; \
 	}
+
+test-rust-cov: require-llvm-cov
 	cargo llvm-cov --workspace
 	cargo test --workspace --doc
+
+# 并行执行单测和集成测试，统一生成控制台报告。JSON 和 LCOV 由 CI 的 always() 步骤导出。
+test-rust-instrumented: require-llvm-cov
+	python3 scripts/ci/rust_coverage.py
+	cargo llvm-cov report
 
 # 覆盖率 HTML 报告（本地排查用）
 test-rust-html:

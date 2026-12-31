@@ -408,6 +408,7 @@ class FakeProvider:
                 response,
                 frames,
                 request_index=request_index,
+                request=request,
                 before_first_content=before_first_content,
             )
             await response.write_eof()
@@ -420,9 +421,8 @@ class FakeProvider:
     async def _wait_delay(request: web.Request, seconds: float) -> None:
         """可中止的等待：客户端一断就返回（不把 sleep 睡满）。
 
-        等待类旋钮（``header_delay`` / 非流式 ``delay``）的存在意义是撑开"响应
-        未到"的窗口；窗口一旦被客户端放弃（首块超时、interrupt、场景结束），继续
-        睡只是把 teardown 拖长——probe 的单场景墙钟因此白付。
+        响应头、非流式响应、流式帧都要守住剧本的延迟。客户端因超时、interrupt 或
+        场景结束而断开后，继续等待只会拖长 teardown。
         """
         deadline = time.monotonic() + seconds
         while True:
@@ -468,13 +468,19 @@ class FakeProvider:
         frames: Sequence[SSEFrame],
         *,
         request_index: int,
+        request: web.Request | None = None,
         before_first_content: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """逐帧等待 + 写；每写成一帧登记一次发射时刻（``[DONE]`` 不登记）。"""
         frame_index = 0
         for frame in frames:
             if frame.delay:
-                await asyncio.sleep(frame.delay)
+                if request is None:
+                    await asyncio.sleep(frame.delay)
+                else:
+                    await self._wait_delay(request, frame.delay)
+                    if request.transport is None or request.transport.is_closing():
+                        raise ConnectionResetError
             if before_first_content is not None and frame.kind == "content":
                 await before_first_content()
                 before_first_content = None

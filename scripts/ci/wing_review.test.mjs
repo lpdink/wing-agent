@@ -147,7 +147,8 @@ function ciRun({ event = 'pull_request', action, changes, pull = pr, run = '42',
   };
 }
 
-const gates = ['Python Check', 'Rust Check', 'Go Check', 'Probe Check'];
+const gates = ['Python Check', 'Rust lint and doctests', 'Rust coverage', 'Rust Check',
+  'Go Static', 'Go Race', 'Go Coverage', 'Go Check', 'Probe Check'];
 const checks = [...gates, 'Coverage Report', 'Update Coverage Comment'];
 
 test('ordinary PR edits skip all jobs without cancelling CI or replacing required checks', () => {
@@ -190,18 +191,188 @@ test('CI runs one strict Go probe, SDK tests, race and both patch gates against 
   assert.ok(commands.includes('make test-python'));
   assert.ok(commands.includes('make test-go-race GO_TEST_ARGS=-count=1'));
   assert.ok(commands.includes('make test-go-cov GO_TEST_ARGS=-count=1'));
-  assert.ok(commands.includes('make test-rust-cov'));
+  assert.ok(commands.includes('make test-rust-instrumented'));
+  assert.ok(commands.includes('cargo test --workspace --doc'));
   assert.ok(commands.includes('python3 scripts/ci/patch_coverage_go_report_test.py'));
   assert.doesNotMatch(JSON.stringify(jobs), /coverage-python|patch-python|develop-v2|WING_TEST_PYTHON/);
-  for (const lang of ['go', 'rust']) {
-    const gate = steps.find(s => s.run?.includes(`make patch-cov-${lang}`));
+  for (const [lang, id] of [['go', 'go-coverage'], ['rust', 'rust-coverage']]) {
+    const gate = ci.jobs[id].steps.find(s => s.run?.includes(`make patch-cov-${lang}`));
     assert.equal(gate.env.PATCH_BASE, '${{ github.event.pull_request.base.sha }}');
-    assert.equal(ci.jobs[`${lang}-check`].steps[0].with.ref, '${{ inputs.ref || github.sha }}');
+    assert.equal(ci.jobs[id].steps[0].with.ref, '${{ inputs.ref || github.sha }}');
   }
   const upload = steps.find(s => s.with?.name === 'go-probe-execution');
   assert.equal(upload.with.path, 'target/go/probe-go-execution.json');
   assert.equal(upload.with['if-no-files-found'], 'error');
   assert.equal(upload.if, 'always()');
+});
+
+test('Go jobs run independently with separate build caches and mandatory checks', () => {
+  for (const [id, commands] of Object.entries({
+    'go-static': ['make check-go', 'CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go -C gateway build -mod=readonly ./...'],
+    'go-race': ['make test-go-race GO_TEST_ARGS=-count=1'],
+    'go-coverage': ['python3 scripts/ci/patch_coverage.py --selftest-go',
+      'python3 scripts/ci/patch_coverage_go_report_test.py', 'make test-go-cov GO_TEST_ARGS=-count=1'],
+  })) {
+    const job = ci.jobs[id];
+    assert.equal(job.needs, undefined);
+    assert.equal(job.permissions, undefined);
+    assert.equal(job['continue-on-error'], undefined);
+    const [checkout, setup, cache, deps] = job.steps;
+    assert.equal(checkout.id, 'checkout');
+    assert.equal(job.outputs.sha, '${{ steps.checkout.outputs.commit }}');
+    assert.deepEqual(checkout.with, {
+      ref: '${{ inputs.ref || github.sha }}', 'fetch-depth': '0', 'persist-credentials': 'false',
+    });
+    assert.equal(setup.id, 'go');
+    assert.equal(setup.with['go-version-file'], 'gateway/go.mod');
+    assert.equal(setup.with.cache, 'false');
+    assert.deepEqual(cache.with.path.trim().split('\n'), ['~/go/pkg/mod', '~/.cache/go-build']);
+    assert.match(cache.with.key, /github\.job.*steps\.go\.outputs\.go-version.*gateway\/go\.mod.*gateway\/go\.sum/);
+    assert.match(deps.run, /go -C gateway mod download\s+git diff --exit-code -- gateway\/go.mod gateway\/go.sum/);
+    for (const step of [checkout, setup, deps, ...commands.map(cmd => job.steps.find(s => s.run === cmd))]) {
+      assert.equal(step.if, undefined);
+      assert.equal(step['continue-on-error'], undefined);
+    }
+  }
+  const steps = ci.jobs['go-static'].steps;
+  const bench = steps.find(s => s.id === 'go_bench');
+  assert.equal(bench.if, "github.event_name == 'pull_request'");
+  assert.equal(bench['continue-on-error'], undefined);
+  assert.equal(bench.env.BASE_SHA, '${{ github.event.pull_request.base.sha }}');
+  assert.ok(bench.run.includes(`git diff --name-only "$BASE_SHA"...HEAD -- 'gateway/*.go' ':!gateway/*_test.go'`));
+  assert.match(bench.run, /-bench \. -benchmem -benchtime=1x -count=1 \.\/\.\.\./);
+  const results = steps.find(s => s.with?.name === 'go-benchmark-${{ steps.go_bench.outputs.sha }}');
+  assert.equal(results.if, "always() && steps.go_bench.outputs.sha != ''");
+  assert.equal(results.with['retention-days'], '30');
+  assert.equal(results.with['if-no-files-found'], 'error');
+});
+
+test('only default branch pushes save Go and Rust build caches', () => {
+  const push = "github.event_name == 'push' && github.ref_name == github.event.repository.default_branch";
+  for (const id of ['go-static', 'go-race', 'go-coverage']) {
+    const steps = ci.jobs[id].steps;
+    const restore = steps.find(s => s.uses === 'actions/cache/restore@v5');
+    const save = steps.find(s => s.uses === 'actions/cache/save@v5');
+    assert.equal(restore.id, 'go-cache');
+    const miss = "steps.go-cache.outputs.cache-primary-key && steps.go-cache.outputs.cache-hit != 'true'";
+    assert.equal(save.if.trim(), `${push} && ${miss}`);
+    assert.equal(save.with.key, '${{ steps.go-cache.outputs.cache-primary-key }}');
+    assert.equal(save.with.path, restore.with.path);
+  }
+  for (const id of ['rust-static', 'rust-coverage']) {
+    const cache = ci.jobs[id].steps.find(s => s.uses === 'Swatinem/rust-cache@v2');
+    assert.equal(cache.with['save-if'], '${{ ' + push + ' }}');
+  }
+});
+
+test('Go Check runs after failures and requires three successful jobs on the same revision', () => {
+  const check = ci.jobs['go-check'];
+  assert.deepEqual(check.needs, ['go-static', 'go-race', 'go-coverage']);
+  assert.match(check.if, /always\(\)/);
+  assert.equal(check['continue-on-error'], undefined);
+  assert.equal(check.permissions, undefined);
+  const [gate] = check.steps;
+  assert.equal(gate.if, undefined);
+  assert.equal(gate['continue-on-error'], undefined);
+  assert.deepEqual(gate.env, {
+    STATIC: '${{ needs.go-static.result }}', RACE: '${{ needs.go-race.result }}', COVERAGE: '${{ needs.go-coverage.result }}',
+    STATIC_SHA: '${{ needs.go-static.outputs.sha }}', RACE_SHA: '${{ needs.go-race.outputs.sha }}',
+    COVERAGE_SHA: '${{ needs.go-coverage.outputs.sha }}',
+  });
+  const success = { STATIC: 'success', RACE: 'success', COVERAGE: 'success' };
+  const revisions = { STATIC_SHA: 'abc', RACE_SHA: 'abc', COVERAGE_SHA: 'abc' };
+  const run = env => execFileSync('bash', ['-e', '-c', gate.run], { env, stdio: 'pipe' });
+  const valid = { ...success, ...revisions };
+  run(valid);
+  for (const key of Object.keys(success)) {
+    for (const result of ['failure', 'skipped', 'cancelled', '']) {
+      assert.throws(() => run({ ...valid, [key]: result }), { status: 1 });
+    }
+    for (const sha of ['def', '']) {
+      assert.throws(() => run({ ...valid, [`${key}_SHA`]: sha }), { status: 1 });
+    }
+  }
+  assert.throws(() => run({ ...success, STATIC_SHA: '', RACE_SHA: '', COVERAGE_SHA: '' }), { status: 1 });
+});
+
+test('Go Check forwards coverage evidence even when another Go job fails', () => {
+  const coverage = ci.jobs['go-coverage'];
+  const evidence = {
+    unit_result: '${{ steps.go_unit.outcome }}', gate_result: '${{ steps.go_patch.outcome }}',
+    merge_base: '${{ steps.go_revisions.outputs.merge_base }}',
+    patch_artifact_id: '${{ steps.upload_go_patch.outputs.artifact-id }}',
+    totals_artifact_id: '${{ steps.upload_go_totals.outputs.artifact-id }}',
+  };
+  assert.deepEqual(coverage.outputs, { sha: '${{ steps.checkout.outputs.commit }}', ...evidence });
+  assert.deepEqual(ci.jobs['coverage-report'].needs, ['rust-check', 'go-check']);
+  for (const key of Object.keys(evidence)) {
+    assert.equal(ci.jobs['go-check'].outputs[key], '${{ needs.go-coverage.outputs.' + key + ' }}');
+  }
+  const step = id => coverage.steps.find(s => s.id === id);
+  assert.equal(step('go_unit').run, 'make test-go-cov GO_TEST_ARGS=-count=1');
+  assert.match(step('go_revisions').run, /patch_coverage_go_unit\.py resolve/);
+  assert.match(step('go_unit_totals').run, /patch_coverage_go_unit\.py measure/);
+  assert.equal(step('upload_go_patch').with.name, 'go-patch');
+  assert.equal(step('upload_go_totals').with.name, 'coverage-go-unit');
+  const patch = step('go_patch');
+  assert.match(patch.run, /make patch-cov-go/);
+  assert.equal(patch.if, "always() && github.event_name == 'pull_request' && steps.go_unit.outcome != 'skipped'");
+  assert.equal(patch['continue-on-error'], undefined);
+  for (const [name, path, missing] of [
+    ['go-coverage', 'target/go/coverage-go.out', 'error'], ['go-patch', 'target/go/patch-go.json', 'error'],
+    ['coverage-go-unit', 'coverage-go-unit.json', 'warn'],
+  ]) {
+    const upload = coverage.steps.find(s => s.with?.name === name);
+    assert.match(upload.if, /always\(\)/);
+    assert.equal(upload.with.path, path);
+    assert.equal(upload.with['retention-days'], '14');
+    assert.equal(upload.with['if-no-files-found'], missing);
+    assert.equal(upload['continue-on-error'], missing === 'warn' ? 'true' : undefined);
+  }
+});
+
+test('Rust Check requires both builds and forwards coverage even after failure', () => {
+  const lint = ci.jobs['rust-static'];
+  const coverage = ci.jobs['rust-coverage'];
+  const gate = ci.jobs['rust-check'];
+  for (const build of [lint, coverage]) {
+    const [checkout] = build.steps;
+    assert.equal(checkout.with.ref, '${{ inputs.ref || github.sha }}');
+    assert.equal(checkout.with['persist-credentials'], 'false');
+    assert.equal(build.outputs.sha, '${{ steps.checkout.outputs.commit }}');
+    assert.equal(checkout.id, 'checkout');
+    assert.ok(build.steps.every(step => !step['continue-on-error']));
+  }
+  assert.deepEqual(lint.steps.filter(s => s.run).map(s => s.run), ['make check-rust', 'cargo test --workspace --doc']);
+  assert.equal(coverage.steps[0].with['fetch-depth'], '0');
+  const [instrument, summary, patch, upload] = coverage.steps.slice(-4);
+  assert.equal(instrument.run, 'make test-rust-instrumented');
+  assert.equal(summary.if, 'always()');
+  assert.equal(summary.run, 'cargo llvm-cov report --json --summary-only --output-path coverage-rust.json');
+  assert.equal(patch.if, "always() && github.event_name == 'pull_request'");
+  assert.equal(patch.run, 'make patch-cov-rust');
+  assert.equal(upload.if, 'always()');
+  assert.equal(upload.id, 'upload_rust');
+  assert.equal(upload.with.path.trim(), 'coverage-rust.json\npatch-rust.json');
+  assert.equal(coverage.outputs.artifact_id, '${{ steps.upload_rust.outputs.artifact-id }}');
+  assert.equal(gate.outputs.artifact_id, '${{ needs.rust-coverage.outputs.artifact_id }}');
+  assert.deepEqual(gate.needs, ['rust-static', 'rust-coverage']);
+  assert.match(gate.if, /^always\(\) &&/);
+  const [check] = gate.steps;
+  assert.deepEqual(check.env, {
+    STATIC_RESULT: '${{ needs.rust-static.result }}', COVERAGE_RESULT: '${{ needs.rust-coverage.result }}',
+    STATIC_SHA: '${{ needs.rust-static.outputs.sha }}', COVERAGE_SHA: '${{ needs.rust-coverage.outputs.sha }}',
+  });
+  const run = overrides => execFileSync('bash', ['-e', '-c', check.run], { env: {
+    STATIC_RESULT: 'success', COVERAGE_RESULT: 'success', STATIC_SHA: 'abc', COVERAGE_SHA: 'abc', ...overrides,
+  } });
+  run({});
+  for (const status of ['failure', 'cancelled', 'skipped', '']) {
+    assert.throws(() => run({ STATIC_RESULT: status }));
+    assert.throws(() => run({ COVERAGE_RESULT: status }));
+  }
+  assert.throws(() => run({ STATIC_SHA: 'def' }));
+  assert.throws(() => run({ STATIC_SHA: '', COVERAGE_SHA: '' }));
 });
 
 test('publish coverage from the trusted base client only for the same open PR revision', async () => {
