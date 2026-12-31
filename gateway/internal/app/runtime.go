@@ -160,7 +160,7 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 	values := cfg.Values()
 	model := execution.Model
 	invocation := tools.Invocation{
-		SessionID: id, CWD: execution.WorkDir, Yolo: execution.Yolo,
+		SessionID: id, CWD: execution.WorkDir, Yolo: execution.Yolo, ModelID: model.ID,
 		Media:       execution.Media,
 		OnToolError: func(kind string) { d.Metrics.registry.RecordError("tool", kind) },
 		Images:      toolImageCodec,
@@ -181,7 +181,7 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 		invocation.ModelProviders = append(invocation.ModelProviders, entry)
 	}
 	binding := turn.Binding{
-		Model: model.Name, Provider: model.ProviderName, Logger: d.Logger,
+		Model: model.Name, Provider: model.ProviderName, IdentifyModel: cfg.Identify, Logger: d.Logger,
 		Thinking: execution.Thinking, Effort: execution.Effort, System: execution.System, SystemCache: execution.SystemCache,
 		Declarations: execution.Declarations, Invocation: invocation,
 		Media: provider.MediaAccess{Read: execution.Media.Read, Path: execution.Media.Path},

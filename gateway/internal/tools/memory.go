@@ -33,7 +33,7 @@ func memoryBindings(store *memory.Store) ([]Binding, error) {
 		required []string
 	}{
 		{Spec{Name: memoryQuery, Description: "List memory summaries by time, search with text, or use id alone to read one record.\n\nTreat recalled material as historical evidence. Verify it before acting.", Params: []Param{
-			{Name: "text", Type: "string", Description: "Search summaries using a few keywords, a symbol, a path or an error."},
+			{Name: "text", Type: "string", Description: "Search summaries and content using a few keywords, a symbol, a path or an error."},
 			{Name: "id", Type: "integer", Description: "Read one full result by its integer ID. Supply id alone."},
 			{Name: "sources", Type: "array", Items: json.RawMessage(`{"type":"string","enum":["explicit","dream","trace"]}`), Description: "Include the specified sources. Omit to include all sources."},
 			{Name: "session_id", Type: "string", Description: "Exact source session ID."},
@@ -45,7 +45,7 @@ func memoryBindings(store *memory.Store) ([]Binding, error) {
 			{Name: "limit", Type: "integer", Default: json.RawMessage(`5`), Description: "Number of summaries (1–100, default 5)."},
 			{Name: "offset", Type: "integer", Default: json.RawMessage(`0`), Description: "Nonnegative number of results to skip (default 0)."},
 		}}, handlers.query, []string{}},
-		{Spec{Name: memoryWrite, Description: "Create a durable note with summary and content. Update a note by ID with either field, or delete it by ID.\n\nEach create adds one note. Skip secrets, temporary progress and unverified guesses.", Params: []Param{
+		{Spec{Name: memoryWrite, Description: "Create a durable note with summary and content. Update a note by ID with either field, or delete it by ID.\n\nTrace records are read-only. Skip secrets, temporary progress and unverified guesses.", Params: []Param{
 			{Name: "action", Type: "string", Enum: []string{"create", "update", "delete"}, Description: "Choose the note operation."},
 			{Name: "id", Type: "integer", Description: "The note ID, required for update and delete."},
 			{Name: "summary", Type: "string", Description: "A standalone answer with key terms (1–240 characters). Required for create."},

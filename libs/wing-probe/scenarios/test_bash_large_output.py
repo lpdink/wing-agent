@@ -18,7 +18,7 @@ DEADLINE_SECONDS = 5.0
 
 MARKER_RE = re.compile(
     r"\.\.\. \[truncated, original length: (?P<length>\d+) chars, "
-    r"full result saved to: (?P<path>\S+?\.txt)\. Use Read tool to view it\.\]"
+    r"full result saved to: (?P<path>\S+?\.txt)\.\]"
 )
 
 

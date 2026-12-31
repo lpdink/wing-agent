@@ -389,3 +389,26 @@ func TestInterruptedGenerationBackoffDoesNotRetry(t *testing.T) {
 		t.Fatalf("interrupted retry advanced the conversation: %+v (%v)", state, err)
 	}
 }
+
+func TestPinnedCallNameResolvesConfiguredIdentity(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		b := Binding{Provider: "retry", Model: "next", IdentifyModel: func(provider, name string) (string, bool) {
+			if provider != "retry" || name != "pinned" {
+				t.Fatalf("wrong identity: %q/%q", provider, name)
+			}
+			if known {
+				return "retry-id", true
+			}
+			return "", false
+		}}
+		b.Invocation.ModelID = "next-id"
+		b.pinCallName("pinned")
+		want := ""
+		if known {
+			want = "retry-id"
+		}
+		if b.Model != "pinned" || b.Invocation.Model != "pinned" || b.Invocation.ModelID != want {
+			t.Fatalf("unexpected model %s/%s/%s", b.Model, b.Invocation.Model, b.Invocation.ModelID)
+		}
+	}
+}

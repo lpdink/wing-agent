@@ -117,7 +117,7 @@ async def test_bash_stream_spills_keep_unicode_and_execution_origin(
     assert streams.data["tool_success"] is True
     assert "[stderr] " in streams.data["tool_result"]
     matches = re.findall(
-        r"original length: (\d+) chars, full result saved to: (.+?\.txt)\. Use Read tool",
+        r"original length: (\d+) chars, full result saved to: (.+?\.txt)\.\]",
         streams.data["tool_result"],
     )
     assert [int(length) for length, _ in matches] == [len(stdout), len(stderr)]

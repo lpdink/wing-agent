@@ -16,11 +16,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
+from aiohttp.web import Request
 
-from wing_probe import DriverHttp, DriverHttpError, Probe, Turn
+from wing_probe import DriverHttp, DriverHttpError, Probe, ToolCall, Turn
 from wing_probe.env import ProbeEnv
 
 #: 两个 provider 共用的调用名（发给上游的值，剧本按它路由）。
@@ -145,3 +147,46 @@ async def test_same_id_across_providers_boots_into_setup_mode(
     finally:
         await http.close()
         await env.stop()
+
+
+@pytest.mark.probe_env(
+    models=[P1_SPEC],
+    provider_extra={"max_retries": 1, "max_retry_delay": 0},
+    extra_providers=[{"name": "probe2", "models": [P2_SPEC]}],
+)
+@pytest.mark.asyncio
+async def test_bash_model_id_comes_from_successful_attempt(
+    probe: Probe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reached, resume = asyncio.Event(), asyncio.Event()
+
+    async def hold_headers(request: Request, seconds: float) -> None:
+        reached.set()
+        await resume.wait()
+
+    monkeypatch.setattr(probe.provider, "_wait_delay", hold_headers)
+    command = 'printf "%s/%s" "$WING_MODEL_ID" "$WING_MODEL_NAME"'
+    probe.register(
+        SHARED_NAME,
+        Turn.of(header_delay=1),
+        Turn.of(tool_calls=[ToolCall("Bash", {"command": command})]),
+        Turn.of(text="checked"),
+    )
+    session = await probe.session(model="p1-shared", tools=["Bash"], yolo=True)
+    await session.send("check identity on retry")
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=10)
+        await probe.driver_required.http.update_session(
+            session.session_id, model_id="p2-shared"
+        )
+    finally:
+        resume.set()
+    result = await session.watch.expect("turn_result")
+    assert result.data["result"] == "checked"
+    assert [r.path for r in probe.requests_for(SHARED_NAME)] == [
+        P1_PATH,
+        P2_PATH,
+        P2_PATH,
+    ]
+    (bash,) = session.watch.events("tool_call_result")
+    assert bash.data["tool_result"].endswith("\np2-shared/shared")

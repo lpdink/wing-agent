@@ -31,7 +31,7 @@ type Invocation struct {
 	OnToolError            func(kind string)
 	Media                  MediaWriter
 	Images                 ImageCodec
-	Model                  string
+	Model, ModelID         string
 	Vision                 bool
 	ImageMaxBytes          int64
 	ImageMaxEdge           int64

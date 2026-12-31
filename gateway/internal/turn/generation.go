@@ -26,7 +26,19 @@ var (
 	errCutTool = errors.New("模型本轮有 content 但 tool call 未收敛（流被截断）：content 已提交，未收敛的 tool call 未提交")
 )
 
-func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Binding, turnResult *session.Result) (conversation.Message, bool, error) {
+// Retries keep the call name, but may resolve a new provider or model catalog.
+func (b *Binding) pinCallName(name string) {
+	if b.Model == name {
+		return
+	}
+	b.Model, b.Invocation.Model = name, name
+	b.Invocation.ModelID = ""
+	if b.IdentifyModel != nil {
+		b.Invocation.ModelID, _ = b.IdentifyModel(b.Provider, name)
+	}
+}
+
+func (r *Runner) generate(ctx context.Context, active *session.Turn, binding *Binding, turnResult *session.Result) (conversation.Message, bool, error) {
 	policy := binding.GenerationRetry
 	if policy == nil {
 		defaults := provider.DefaultConfig()
@@ -46,19 +58,19 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 			return conversation.Message{}, false, err
 		}
 		if attempt > 1 || r.deps.BeforeModel != nil {
-			binding, err = r.deps.Resolve(ctx, active)
+			*binding, err = r.deps.Resolve(ctx, active)
 			if err != nil {
 				return conversation.Message{}, false, err
 			}
-			binding.Model = model
+			binding.pinCallName(model)
 		}
 		if r.deps.BeforeModel != nil {
 			if err := active.StartPreparedCompaction(ctx); err != nil {
 				return conversation.Message{}, false, err
 			}
 		}
-		stream, authoritativeStop, err := r.stream(ctx, active, binding, window)
-		message := assistantMessage(binding, stream)
+		stream, authoritativeStop, err := r.stream(ctx, active, *binding, window)
+		message := assistantMessage(*binding, stream)
 		if cause := ctx.Err(); cause != nil {
 			if err := commitPartial(context.WithoutCancel(ctx), active, model, message); err != nil {
 				return conversation.Message{}, false, err
@@ -95,7 +107,7 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 		if attempt > policy.MaxRetries {
 			retry.Exhausted, retry.Delay = true, 0
 		}
-		r.observeRetry(ctx, &binding, "main", retry)
+		r.observeRetry(ctx, binding, "main", retry)
 		if retry.Exhausted {
 			return conversation.Message{}, false, err
 		}
