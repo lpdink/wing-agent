@@ -1,24 +1,15 @@
-//! `export_logo` — 把欢迎屏的像素网格导出成品牌资产（SVG）。
-// Example binary: its console output is the result it reports.
-#![allow(clippy::print_stdout, clippy::print_stderr)]
+//! 导出 Wing TUI 欢迎屏的像素预览，复用 [`wing::ui::welcome::art`] 的幼燕 Ember
+//! 和 [`wing::ui::welcome::wordmark::Size::settled_pixels`] 的定格字标。
 //!
 //! ```text
-//! cargo run -p wing --example export_logo            # 写到 assets/
-//! cargo run -p wing --example export_logo -- /tmp/x  # 写到别处
+//! cargo run -p wing --example export_logo            # 写到当前目录的 target/export_logo/
+//! cargo run -p wing --example export_logo -- /tmp/x  # 指定输出目录
 //! ```
 //!
-//! 产出三份（前两份是页头图，`<picture>` 按 GitHub 主题切换）：
-//!
-//! * `banner-dark.svg` / `banner-light.svg` —— 飞行海鸥 + `❯ wing_` 字标；
-//! * `gull.svg` —— 站姿 mascot 单只（favicon 底稿）。
-//!
-//! **同一份数据源**：读的就是 [`wing::ui::welcome::art`]（引擎渲染终端的那几个
-//! 网格）与 [`wing::ui::welcome::wordmark::Size::settled_pixels`]（定格字标）。
-//! 改画之后重跑本 example，资产自动跟上 —— 不存在"资产和真机漂移"。
-//!
-//! 社交预览图（`assets/social-preview.png`，1280×640）需要浏览器渲染，不在本
-//! example 里：把 banner 贴进一个 1280×640 的深色页面，用 headless Chrome 截
-//! `--window-size=1280,640` 即可。
+//! `tui-dark.svg` 和 `tui-light.svg` 展示飞行姿态与 `❯ wing_`，`ember.svg` 展示待机姿态。
+//! 预览文件与 `assets/` 下的正式横幅分开命名，避免覆盖发布素材。
+
+#![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::fmt::Write as _;
 use std::fs;
@@ -29,14 +20,14 @@ use wing::ui::welcome::sprite;
 use wing::ui::welcome::sprite::Rgb;
 use wing::ui::welcome::wordmark;
 
-/// 品牌点缀色 —— 与终端默认主题的 accent 一致（cyan）。
+/// 预览统一用青色绘制翼斑。
 const ACCENT: Rgb = (34, 211, 238);
 
-/// 一只海鸥与 wordmark 之间的间隔像素。
+/// 幼燕与字标之间的间隔像素。
 const GAP: usize = 5;
-/// lockup 四周留白。
+/// 组合图四周留白。
 const PAD: usize = 4;
-/// 每个海鸥像素的显示尺寸。
+/// 每个幼燕像素的显示尺寸。
 const SCALE: usize = 6;
 
 /// 一条矩形：`(x, y, w, h, color)`。
@@ -46,8 +37,7 @@ fn hex(rgb: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2)
 }
 
-/// 字母网格 → rect：行内合并同名同色的连续段。`appearance` 决定海鸥的
-/// 羽色（亮底页头用浅蓝灰那套，否则白羽在浅色背景上是空心的）。
+/// 字母网格 → rect：行内合并同名同色的连续段。`appearance` 决定幼燕的描边与羽色。
 fn sprite_rects(
     grid: &[&str],
     x0: usize,
@@ -112,20 +102,20 @@ fn svg(rects: &[Rect], width: usize, height: usize, scale: usize, title: &str) -
     out
 }
 
-/// 飞行海鸥与定格字标垂直居中。viewBox 的单位是半个海鸥像素。
+/// 飞行中的幼燕与定格字标垂直居中。viewBox 的单位是半个幼燕像素。
 fn banner(appearance: wing::config::Appearance) -> String {
-    let gull = art::FLY_3;
-    let gull_w = art::FLY_3_COLS;
-    let gull_h = gull.len();
+    let swallow = art::FLY_3;
+    let swallow_w = art::FLY_3_COLS;
+    let swallow_h = swallow.len();
     let wordmark = wordmark::Size::Wide;
     let wordmark_h = wordmark.rows() * 2;
-    let height = gull_h.max(wordmark_h) + PAD * 2;
-    let mut rects = sprite_rects(gull, PAD, (height - gull_h) / 2, appearance);
+    let height = swallow_h.max(wordmark_h) + PAD * 2;
+    let mut rects = sprite_rects(swallow, PAD, (height - swallow_h) / 2, appearance);
     for (x, y, w, h, _) in &mut rects {
         (*x, *y, *w, *h) = (*x * 2, *y * 2, *w * 2, *h * 2);
     }
 
-    let wordmark_x = PAD + gull_w + GAP;
+    let wordmark_x = PAD + swallow_w + GAP;
     let wordmark_y = height - wordmark_h;
     let mut wordmark_rects: Vec<Rect> = Vec::new();
     for (x, y, rgb) in wordmark.settled_pixels(appearance) {
@@ -148,15 +138,15 @@ fn banner(appearance: wing::config::Appearance) -> String {
         width * 2,
         height * 2,
         SCALE / 2,
-        "wing — Towards general agent runtime",
+        "Wing TUI — Ember in flight",
     )
 }
 
 fn main() {
-    let dir: PathBuf = std::env::args()
+    let dir = std::env::args_os()
         .nth(1)
-        .unwrap_or_else(|| "assets".to_string())
-        .into();
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target/export_logo"));
     if let Err(e) = fs::create_dir_all(&dir) {
         eprintln!("export_logo: {e}");
         std::process::exit(1);
@@ -169,19 +159,19 @@ fn main() {
         }
     };
 
-    write("banner-dark.svg", banner(wing::config::Appearance::Dark));
-    write("banner-light.svg", banner(wing::config::Appearance::Light));
+    write("tui-dark.svg", banner(wing::config::Appearance::Dark));
+    write("tui-light.svg", banner(wing::config::Appearance::Light));
 
     let perched = art::PERCHED_IDLE;
     let w = perched.iter().map(|r| r.chars().count()).max().unwrap_or(0);
     write(
-        "gull.svg",
+        "ember.svg",
         svg(
             &sprite_rects(perched, 0, 0, wing::config::Appearance::Dark),
             w,
             perched.len(),
             SCALE,
-            "wing mascot",
+            "Wing TUI — Ember at rest",
         ),
     );
 }
