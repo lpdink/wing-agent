@@ -218,6 +218,8 @@ test('Go jobs run independently with separate build caches and mandatory checks'
     assert.equal(job.permissions, undefined);
     assert.equal(job['continue-on-error'], undefined);
     const [checkout, setup, cache, deps] = job.steps;
+    assert.equal(checkout.id, 'checkout');
+    assert.equal(job.outputs.sha, '${{ steps.checkout.outputs.commit }}');
     assert.deepEqual(checkout.with, {
       ref: '${{ inputs.ref || github.sha }}', 'fetch-depth': '0', 'persist-credentials': 'false',
     });
@@ -245,7 +247,25 @@ test('Go jobs run independently with separate build caches and mandatory checks'
   assert.equal(results.with['if-no-files-found'], 'error');
 });
 
-test('Go Check runs after failures and accepts only three successful jobs', () => {
+test('only default branch pushes save Go and Rust build caches', () => {
+  const push = "github.event_name == 'push' && github.ref_name == github.event.repository.default_branch";
+  for (const id of ['go-static', 'go-race', 'go-coverage']) {
+    const steps = ci.jobs[id].steps;
+    const restore = steps.find(s => s.uses === 'actions/cache/restore@v5');
+    const save = steps.find(s => s.uses === 'actions/cache/save@v5');
+    assert.equal(restore.id, 'go-cache');
+    const miss = "steps.go-cache.outputs.cache-primary-key && steps.go-cache.outputs.cache-hit != 'true'";
+    assert.equal(save.if.trim(), `${push} && ${miss}`);
+    assert.equal(save.with.key, '${{ steps.go-cache.outputs.cache-primary-key }}');
+    assert.equal(save.with.path, restore.with.path);
+  }
+  for (const id of ['rust-static', 'rust-coverage']) {
+    const cache = ci.jobs[id].steps.find(s => s.uses === 'Swatinem/rust-cache@v2');
+    assert.equal(cache.with['save-if'], '${{ ' + push + ' }}');
+  }
+});
+
+test('Go Check runs after failures and requires three successful jobs on the same revision', () => {
   const check = ci.jobs['go-check'];
   assert.deepEqual(check.needs, ['go-static', 'go-race', 'go-coverage']);
   assert.match(check.if, /always\(\)/);
@@ -256,27 +276,36 @@ test('Go Check runs after failures and accepts only three successful jobs', () =
   assert.equal(gate['continue-on-error'], undefined);
   assert.deepEqual(gate.env, {
     STATIC: '${{ needs.go-static.result }}', RACE: '${{ needs.go-race.result }}', COVERAGE: '${{ needs.go-coverage.result }}',
+    STATIC_SHA: '${{ needs.go-static.outputs.sha }}', RACE_SHA: '${{ needs.go-race.outputs.sha }}',
+    COVERAGE_SHA: '${{ needs.go-coverage.outputs.sha }}',
   });
   const success = { STATIC: 'success', RACE: 'success', COVERAGE: 'success' };
+  const revisions = { STATIC_SHA: 'abc', RACE_SHA: 'abc', COVERAGE_SHA: 'abc' };
   const run = env => execFileSync('bash', ['-e', '-c', gate.run], { env, stdio: 'pipe' });
-  run(success);
+  const valid = { ...success, ...revisions };
+  run(valid);
   for (const key of Object.keys(success)) {
     for (const result of ['failure', 'skipped', 'cancelled', '']) {
-      assert.throws(() => run({ ...success, [key]: result }), { status: 1 });
+      assert.throws(() => run({ ...valid, [key]: result }), { status: 1 });
+    }
+    for (const sha of ['def', '']) {
+      assert.throws(() => run({ ...valid, [`${key}_SHA`]: sha }), { status: 1 });
     }
   }
+  assert.throws(() => run({ ...success, STATIC_SHA: '', RACE_SHA: '', COVERAGE_SHA: '' }), { status: 1 });
 });
 
 test('Go Check forwards coverage evidence even when another Go job fails', () => {
   const coverage = ci.jobs['go-coverage'];
-  assert.deepEqual(coverage.outputs, {
+  const evidence = {
     unit_result: '${{ steps.go_unit.outcome }}', gate_result: '${{ steps.go_patch.outcome }}',
     merge_base: '${{ steps.go_revisions.outputs.merge_base }}',
     patch_artifact_id: '${{ steps.upload_go_patch.outputs.artifact-id }}',
     totals_artifact_id: '${{ steps.upload_go_totals.outputs.artifact-id }}',
-  });
+  };
+  assert.deepEqual(coverage.outputs, { sha: '${{ steps.checkout.outputs.commit }}', ...evidence });
   assert.deepEqual(ci.jobs['coverage-report'].needs, ['rust-check', 'go-check']);
-  for (const key of Object.keys(coverage.outputs)) {
+  for (const key of Object.keys(evidence)) {
     assert.equal(ci.jobs['go-check'].outputs[key], '${{ needs.go-coverage.outputs.' + key + ' }}');
   }
   const step = id => coverage.steps.find(s => s.id === id);

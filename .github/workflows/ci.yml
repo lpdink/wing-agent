@@ -94,6 +94,8 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
 
       - name: Cargo fmt and clippy (all targets)
         run: make check-rust
@@ -125,6 +127,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
@@ -186,9 +189,12 @@ jobs:
     name: Go Static${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
     if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
     steps:
       - &go-checkout
         uses: actions/checkout@v4
+        id: checkout
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
@@ -203,9 +209,10 @@ jobs:
 
       # setup-go 按依赖文件生成不可变键。分开保存 race、跨编译和覆盖率构建，避免与 Probe 抢写。
       - &go-cache
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
+        id: go-cache
         with:
-          path: |
+          path: &go-cache-path |
             ~/go/pkg/mod
             ~/.cache/go-build
           key: go-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('gateway/go.mod', 'gateway/go.sum') }}
@@ -265,10 +272,21 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - &save-go-cache
+        uses: actions/cache/save@v5
+        if: >-
+          github.event_name == 'push' && github.ref_name == github.event.repository.default_branch &&
+          steps.go-cache.outputs.cache-primary-key && steps.go-cache.outputs.cache-hit != 'true'
+        with:
+          path: *go-cache-path
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+
   go-race:
     name: Go Race${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
     if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
     steps:
       - *go-checkout
       - *go-toolchain
@@ -278,11 +296,14 @@ jobs:
       - name: Go race detector
         run: make test-go-race GO_TEST_ARGS=-count=1
 
+      - *save-go-cache
+
   go-coverage:
     name: Go Coverage${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
     if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
       unit_result: ${{ steps.go_unit.outcome }}
       gate_result: ${{ steps.go_patch.outcome }}
       merge_base: ${{ steps.go_revisions.outputs.merge_base }}
@@ -374,6 +395,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - *save-go-cache
+
   # 保留 required check 和 coverage-report 的接口。即使上游失败也要转发已生成的报告。
   go-check:
     name: Go Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
@@ -387,15 +410,23 @@ jobs:
       patch_artifact_id: ${{ needs.go-coverage.outputs.patch_artifact_id }}
       totals_artifact_id: ${{ needs.go-coverage.outputs.totals_artifact_id }}
     steps:
-      - name: Require every Go job to succeed
+      - name: Require every Go job to succeed on the same revision
         env:
           STATIC: ${{ needs.go-static.result }}
           RACE: ${{ needs.go-race.result }}
           COVERAGE: ${{ needs.go-coverage.result }}
+          STATIC_SHA: ${{ needs.go-static.outputs.sha }}
+          RACE_SHA: ${{ needs.go-race.outputs.sha }}
+          COVERAGE_SHA: ${{ needs.go-coverage.outputs.sha }}
         run: |
-          echo "Go Static=$STATIC Go Race=$RACE Go Coverage=$COVERAGE"
+          echo "Go Static $STATIC ($STATIC_SHA)"
+          echo "Go Race $RACE ($RACE_SHA)"
+          echo "Go Coverage $COVERAGE ($COVERAGE_SHA)"
           echo "See Go Coverage for patch, merge-base and unit totals logs."
           [[ "$STATIC" == success && "$RACE" == success && "$COVERAGE" == success ]]
+          test -n "$STATIC_SHA"
+          test "$STATIC_SHA" = "$RACE_SHA"
+          test "$STATIC_SHA" = "$COVERAGE_SHA"
 
   probe-check:
     name: Probe Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
