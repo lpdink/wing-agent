@@ -161,12 +161,19 @@ fn a_positive_probe_opens_5522_and_serves_a_clipboard_read() {
     );
 
     let deadline = Instant::now() + Duration::from_secs(3);
+    let mut started = None;
     let mut delivered = None;
     while Instant::now() < deadline && delivered.is_none() {
         match rx.try_recv() {
+            Ok(wing::tui::TermEvent::Clipboard(wing::tui::ClipboardEvent::PasteStarted(
+                target,
+            ))) => started = Some(target),
             Ok(wing::tui::TermEvent::Clipboard(wing::tui::ClipboardEvent::Delivered(
-                wing::tui::ClipboardPayload::Text(text),
-            ))) => delivered = Some(text),
+                wing::tui::ClipboardPayload::Text(text, target),
+            ))) => {
+                assert!(std::sync::Arc::ptr_eq(started.as_ref().unwrap(), &target));
+                delivered = Some(text);
+            }
             Ok(_) => {}
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }

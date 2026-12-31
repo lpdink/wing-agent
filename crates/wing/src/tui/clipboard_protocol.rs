@@ -32,6 +32,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -69,11 +70,15 @@ const MAX_QUEUED_EVENTS: usize = 4;
 const PROGRESS_STEP: usize = 256 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
-/// 剪贴板读回的载荷（App 边界，冻结给 05）。
+/// App 按终端事件顺序认领一次，交付与起始共享同一份归属，队列和失败路径无需另行配对。
+/// `None` 表示设置面板外，`Some(id)` 指向具体输入实例，未认领的文本直接丢弃。
+pub type PasteTarget = Arc<OnceLock<Option<uuid::Uuid>>>;
+
+/// 剪贴板读回的载荷。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardPayload {
     /// 文本表示（`text/plain`）。
-    Text(String),
+    Text(String, PasteTarget),
     /// 图片表示；`name` 本步骤恒为 `None`（协议不带文件名）。
     Image {
         bytes: Vec<u8>,
@@ -85,14 +90,16 @@ pub enum ClipboardPayload {
 /// 通道投给 App 的一条事件：一次读的**整个生命周期**（开始 / 进度 / 交付 / 失败），
 /// 外加与任何读无关的丢弃。
 ///
-/// 拆成这五支而不是「载荷 / 失败」两态，是因为 App 侧要维护一个**占位符 chip**：
+/// 图片读需要让 App 维护一个**占位符 chip**：
 /// 它得知道字节何时开始到、到了多少、这次失败该归给在途的那张图还是与它无关
 /// （队列满时在途的读照常继续，误伤它会把一张正在传的图翻成失败态）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardEvent {
+    /// 收到事件首包，先于 MIME 选择和排队，App 记录本次文本的接收目标。
+    PasteStarted(PasteTarget),
     /// 一条**图片**读刚开始（字节还没到）：App 在光标处插占位符 chip。
     ///
-    /// 只在图片上发：文本读没有占位符可言，App 侧收不到就不必认识它。
+    /// 只在图片上发，文本读没有占位符。
     ImageReadStarted { mime: String },
     /// 在途读的进度快照（节流后；`received` 是**累计**字节数，不是增量）。
     ReadProgress { received: u64 },
@@ -277,12 +284,17 @@ pub(crate) fn read_request(pw_b64: &str, mime: &str, primary: bool, id: &str) ->
 /// 状态机产出的动作，由驱动执行。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
+    PasteStarted(PasteTarget),
     /// 发给终端：read 请求字节。
     Send(Vec<u8>),
     /// 一条**图片**读刚开始：占位符该出现了。
-    ImageReadStarted { mime: String },
+    ImageReadStarted {
+        mime: String,
+    },
     /// 在途读的进度快照（节流后；`received` 是累计字节数）。
-    Progress { received: u64 },
+    Progress {
+        received: u64,
+    },
     /// 读回完成：交付 App。
     Deliver(ClipboardPayload),
     /// 在途读失败：归属当前这条读。带上它的 MIME —— App 侧据此判断这条读有没有
@@ -298,6 +310,7 @@ pub(crate) enum Effect {
 /// 一次已完成的 paste event（listing 与 DONE 都到齐了）。
 #[derive(Debug)]
 struct PendingEvent {
+    target: PasteTarget,
     pw_b64: String,
     primary: bool,
     mimes: Vec<String>,
@@ -306,6 +319,7 @@ struct PendingEvent {
 /// 正在收集的 event（OK 已到，等 listing 与 DONE）。
 #[derive(Debug)]
 struct EventCollector {
+    target: PasteTarget,
     pw_b64: String,
     primary: bool,
     mimes: Vec<String>,
@@ -315,6 +329,7 @@ struct EventCollector {
 /// 在途的 read。`id` 每次唯一：被放弃的 read 残留的包（同 mime、同 pw）必须落不到下一次。
 #[derive(Debug)]
 struct ReadState {
+    target: PasteTarget,
     id: String,
     mime: String,
     data: Vec<u8>,
@@ -401,13 +416,15 @@ impl Session {
                 if self.event.is_some() {
                     tracing::debug!("clipboard: superseding an unfinished paste event");
                 }
+                let target = PasteTarget::default();
                 self.event = Some(EventCollector {
+                    target: target.clone(),
                     pw_b64,
                     primary: packet.primary,
                     mimes: Vec::new(),
                     deadline: now + IDLE_TIMEOUT,
                 });
-                Vec::new()
+                vec![Effect::PasteStarted(target)]
             }
             "DATA" => {
                 if let Some(event) = &mut self.event
@@ -432,6 +449,7 @@ impl Session {
                     return Vec::new();
                 };
                 let pending = PendingEvent {
+                    target: event.target,
                     pw_b64: event.pw_b64,
                     primary: event.primary,
                     mimes: event.mimes,
@@ -557,7 +575,10 @@ impl Session {
                     name: None,
                 }
             } else {
-                ClipboardPayload::Text(String::from_utf8_lossy(&read.data).into_owned())
+                ClipboardPayload::Text(
+                    String::from_utf8_lossy(&read.data).into_owned(),
+                    read.target,
+                )
             };
             vec![Effect::Deliver(payload)]
         };
@@ -589,6 +610,7 @@ impl Session {
         self.reads_started += 1;
         let id = format!("{REQUEST_ID_PREFIX}{}", self.reads_started);
         self.read = Some(ReadState {
+            target: event.target,
             id: id.clone(),
             mime: mime.clone(),
             data: Vec::new(),
@@ -631,8 +653,11 @@ pub(crate) fn spawn(sequences: mpsc::Receiver<Sequence>, events: mpsc::Sender<Te
 }
 
 /// [`spawn`] 的测试缝：写出口可注入（单测不该往真 stdout 上写转义序列）。
-fn spawn_with<W>(mut sequences: mpsc::Receiver<Sequence>, events: mpsc::Sender<TermEvent>, write: W)
-where
+pub(crate) fn spawn_with<W>(
+    mut sequences: mpsc::Receiver<Sequence>,
+    events: mpsc::Sender<TermEvent>,
+    write: W,
+) where
     W: Fn(&[u8]) -> io::Result<()> + Send + Sync + 'static,
 {
     tokio::spawn(async move {
@@ -670,6 +695,11 @@ where
     W: Fn(&[u8]) -> io::Result<()>,
 {
     match effect {
+        Effect::PasteStarted(target) => {
+            let _ = events
+                .send(TermEvent::Clipboard(ClipboardEvent::PasteStarted(target)))
+                .await;
+        }
         Effect::Send(bytes) => {
             if let Err(e) = write(&bytes) {
                 // 终端没了：让随后的超时把这次读收尾，不在这里改状态。
@@ -741,13 +771,15 @@ mod tests {
 
     /// 终端发来的 unsolicited paste event（OK + listing + DONE）。
     fn event_triplet(pw: &str, mimes: &[&str], at_ms: u64, s: &mut Session) -> Vec<Effect> {
-        let mut effects = s.on_sequence(
+        let started = s.on_sequence(
             &packet(
                 &format!("type=read:status=OK:pw={}", b64_encode(pw.as_bytes())),
                 None,
             ),
             at(at_ms),
         );
+        assert!(matches!(started.as_slice(), [Effect::PasteStarted(_)]));
+        let mut effects = Vec::new();
         let listing = if mimes.is_empty() {
             String::new()
         } else {
@@ -957,7 +989,10 @@ mod tests {
                     &response("type=read:status=DONE:id=wing-paste-1", None),
                     at(2)
                 ),
-                vec![Effect::Deliver(ClipboardPayload::Text("hello".into()))],
+                vec![Effect::Deliver(ClipboardPayload::Text(
+                    "hello".into(),
+                    PasteTarget::default()
+                ))],
                 "{echo:?}: 等价的回显必须归属到这次读"
             );
         }
@@ -1074,9 +1109,8 @@ mod tests {
         assert!(s.deadline().is_some(), "在途读要有超时");
     }
 
-    /// 文本读**不**通知 App：占位符是图片独有的东西，文本没有可更新的 chip。
     #[test]
-    fn a_text_read_does_not_announce_itself() {
+    fn a_text_read_does_not_request_an_image_placeholder() {
         let mut s = Session::new();
         let effects = event_triplet("otp", &["text/plain"], 0, &mut s);
         assert_eq!(effects.len(), 1, "{effects:?}");
@@ -1173,7 +1207,10 @@ mod tests {
         );
         assert_eq!(
             effects,
-            vec![Effect::Deliver(ClipboardPayload::Text("hello 世界".into()))]
+            vec![Effect::Deliver(ClipboardPayload::Text(
+                "hello 世界".into(),
+                PasteTarget::default()
+            ))]
         );
         assert!(s.deadline().is_none(), "读完了 = 不需要唤醒");
     }
@@ -1384,7 +1421,10 @@ mod tests {
         );
         assert_eq!(
             effects[0],
-            Effect::Deliver(ClipboardPayload::Text("first".into()))
+            Effect::Deliver(ClipboardPayload::Text(
+                "first".into(),
+                PasteTarget::default()
+            ))
         );
         match &effects[1] {
             Effect::Send(bytes) => {
@@ -1500,7 +1540,10 @@ mod tests {
             assert_eq!(effects.len(), 2, "{label}: {effects:?}");
             assert_eq!(
                 effects[0],
-                Effect::Deliver(ClipboardPayload::Text("second".into())),
+                Effect::Deliver(ClipboardPayload::Text(
+                    "second".into(),
+                    PasteTarget::default()
+                )),
                 "{label}: 先交付第二个事件"
             );
             let Effect::Send(bytes) = &effects[1] else {
@@ -1582,6 +1625,16 @@ mod tests {
 
     // ── 驱动（tokio 任务）─────────────────────────────────────────────────
 
+    async fn next_start(rx: &mut mpsc::Receiver<TermEvent>) -> PasteTarget {
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap();
+        let Some(TermEvent::Clipboard(ClipboardEvent::PasteStarted(target))) = event else {
+            panic!("expected paste start");
+        };
+        target
+    }
+
     /// 端到端：通道收包 → 发出 read 请求（可注入的写出口捕获）→ 收响应 → 交付事件。
     #[tokio::test]
     async fn driver_writes_the_read_request_and_delivers_the_payload() {
@@ -1614,6 +1667,7 @@ mod tests {
             .await
             .unwrap();
 
+        let started = next_start(&mut ev_rx).await;
         // 驱动应该把 read 请求写出去（等它一会儿）。
         let deadline = Instant::now() + Duration::from_secs(2);
         while written.lock().unwrap().is_empty() && Instant::now() < deadline {
@@ -1647,7 +1701,11 @@ mod tests {
             .expect("交付不超时")
             .expect("事件通道还开着");
         match event {
-            TermEvent::Clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(text))) => {
+            TermEvent::Clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
+                text,
+                target,
+            ))) => {
+                assert!(Arc::ptr_eq(&started, &target));
                 assert_eq!(text, "pasted text");
             }
             other => panic!("期望一条文本粘贴事件，得到 {other:?}"),
@@ -1684,6 +1742,7 @@ mod tests {
             .await
             .unwrap();
 
+        next_start(&mut ev_rx).await;
         // 图片读先来一条「开始」（占位符该出现了）——驱动面也钉住它先于失败到达。
         let started = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
             .await
@@ -1750,6 +1809,9 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let first = next_start(&mut ev_rx).await;
+        let second = next_start(&mut ev_rx).await;
+        assert!(!Arc::ptr_eq(&first, &second));
         wait_for("第一个 read 请求写出去", || {
             !written.lock().unwrap().is_empty()
         })
