@@ -9,6 +9,17 @@ use crate::shared::text_edit::{self, EditOp};
 
 mod view;
 
+fn is_openai_host(base: &str) -> bool {
+    // Go 按原始主机名匹配。避免 URL 规范化把全角字母或编码后的域名映射为官方主机。
+    let Some((_, rest)) = base.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority.is_ascii()
+        && !authority.contains('%')
+        && Url::parse(base).is_ok_and(|url| url.host_str() == Some("api.openai.com"))
+}
+
 struct Preset {
     label: &'static str,
     protocol: &'static str,
@@ -65,7 +76,10 @@ impl Field {
             KeyCode::Backspace => EditOp::Backspace,
             KeyCode::Delete => EditOp::Delete,
             KeyCode::Home => EditOp::Move(-(self.cursor as isize)),
-            KeyCode::End => EditOp::Move(self.value.len() as isize),
+            KeyCode::End => {
+                self.cursor = self.value.chars().count();
+                return;
+            }
             _ => return,
         };
         text_edit::apply(&mut self.value, &mut self.cursor, op);
@@ -197,7 +211,7 @@ impl Wizard {
         });
         if self.preset().protocol == "anthropic" {
             provider["max_tokens"] = json!(8192);
-        } else {
+        } else if !is_openai_host(self.base_url()) {
             provider["explicit_cache_mode"] = json!(false);
         }
         json!({

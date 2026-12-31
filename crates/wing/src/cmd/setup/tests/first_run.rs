@@ -59,6 +59,7 @@ async fn a_new_gateway_opens_setup_and_saves_a_usable_default() {
     let provider = &doc["providers"][0];
     assert_eq!(provider["protocol"], "openai");
     assert_eq!(provider["base_url"], "https://api.openai.com/v1");
+    assert!(provider.get("explicit_cache_mode").is_none());
     assert_eq!(provider["api_key"], "sample-key");
     assert_eq!(provider["models"][0]["name"], "my-model");
     let agent = &doc["agents"][0];
@@ -80,6 +81,65 @@ async fn a_new_gateway_opens_setup_and_saves_a_usable_default() {
     assert_eq!(doc["yolo"], false);
     assert_eq!(doc["fleet"]["enabled"], false);
     assert!(backend.written_interface().is_empty());
+}
+
+#[tokio::test]
+async fn chat_cache_default_follows_the_effective_host() {
+    for (url, official) in [
+        ("https://API.OPENAI.COM:443/v1/?tag=one", true),
+        ("https://api.openai.com:8443/模型", true),
+        ("https://api.openai.com.example.test/v1", false),
+        ("https://proxy.api.openai.com/v1", false),
+        ("https://api.openai.com./v1", false),
+        ("https://ａｐｉ.openai.com/v1", false),
+        ("https://%61pi.openai.com/v1", false),
+        (
+            "https://proxy.test/api.openai.com?host=api.openai.com",
+            false,
+        ),
+        ("http://127.0.0.1:8080/v1", false),
+    ] {
+        let mut backend = fresh();
+        backend.set = FakeSet::Failed;
+        let mut events = fill();
+        events.insert(1, paste(url));
+        let _ = run(&backend, &mut AppConfig::default(), events).await;
+        let sets = backend.sets();
+        assert_eq!(sets.len(), 1, "{url}");
+        let provider = &sets[0].document["providers"][0];
+        assert_eq!(provider["base_url"], url);
+        assert_eq!(
+            provider.get("explicit_cache_mode"),
+            (!official).then_some(&Value::Bool(false)),
+            "{url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn end_moves_to_the_character_boundary_after_a_unicode_model_name() {
+    let backend = fresh();
+    let events = vec![
+        enter(),
+        enter(),
+        paste("sample-key"),
+        enter(),
+        paste("模型🪶"),
+        key(KeyCode::Home),
+        key(KeyCode::Right),
+        key(KeyCode::End),
+        key(KeyCode::Left),
+        paste("A"),
+        key(KeyCode::End),
+        key(KeyCode::Char('2')),
+        enter(),
+    ];
+    let (outcome, _) = run(&backend, &mut AppConfig::default(), events).await;
+    assert_eq!(outcome, SetupOutcome::Ready);
+    assert_eq!(
+        backend.sets()[0].document["providers"][0]["models"][0]["name"],
+        "模型A🪶2"
+    );
 }
 
 #[tokio::test]
@@ -179,6 +239,7 @@ async fn backtracking_and_custom_url_do_not_reuse_another_endpoints_key() {
     assert_eq!(provider["base_url"], "https://example.test/proxy");
     assert_eq!(provider["protocol"], "anthropic");
     assert_eq!(provider["max_tokens"], 8192);
+    assert!(provider.get("explicit_cache_mode").is_none());
     assert_eq!(provider["api_key"], "k-qy");
     assert_eq!(provider["models"][0]["name"], "test-模大型");
 }
@@ -321,6 +382,7 @@ async fn switching_presets_discards_old_fields_and_redacts_the_new_key_in_warnin
     assert_eq!(sets.len(), 1);
     let provider = &sets[0].document["providers"][0];
     assert_eq!(provider["base_url"], "https://api.deepseek.com");
+    assert_eq!(provider["explicit_cache_mode"], false);
     assert_eq!(provider["api_key"], "sample-key");
     assert_eq!(provider["models"][0]["name"], "my-model");
     let text = screen(&terminal);
