@@ -66,7 +66,7 @@
       {"key": "tool_result_truncate", "path": "tool_result_truncate", "title": "tool_result_truncate", "doc": "工具结果截断策略", "order": 4, "kind": "object", "has_default": true, "apply": "hot",
         "children": [
           {"key": "max_length", "path": "tool_result_truncate.max_length", "title": "max_length", "doc": "触发截断的字符阈值", "notes": ["null 或负数关闭截断，Bash 仍有每条流 8,388,608 字符的保护上限。", "启用时 Bash 双流合计最多 24,000 字符，超限按流保存到临时文件。"], "kind": "int", "nullable": true, "default": 100000, "has_default": true, "apply": "hot"},
-          {"key": "keep_chars", "path": "tool_result_truncate.keep_chars", "title": "keep_chars", "doc": "截断时头 / 尾各保留的字符数", "notes": ["Bash 在 max_length 不低于 24,000 时按双流预算保留首尾各半。"], "order": 1, "kind": "int", "default": 200, "has_default": true, "apply": "hot"}
+          {"key": "keep_chars", "path": "tool_result_truncate.keep_chars", "title": "keep_chars", "doc": "通用结果头尾各保留的字符数，Bash 默认按命令预算分配", "notes": ["Bash 在 max_length 不低于 24,000 时按双流预算保留首尾各半。"], "order": 1, "kind": "int", "default": 200, "has_default": true, "apply": "hot"}
         ]
       },
       {"key": "images", "path": "images", "title": "images", "doc": "图片读入与请求期保留预算", "order": 5, "kind": "object", "has_default": true, "apply": "hot",

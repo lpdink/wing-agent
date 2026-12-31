@@ -32,9 +32,13 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 		}
 	}
 	budget := time.Duration(min(max(0, args.Timeout), math.MaxInt64/int64(time.Second))) * time.Second
-	limits := bashCaptureLimits(inv.BashCapture)
-	out := bashCapture{limits: limits, dir: inv.TempDir}
-	errOut := bashCapture{limits: limits, dir: inv.TempDir}
+	limits := bashCaptureLimits(inv.Truncation)
+	var dir string
+	if inv.Truncation != nil {
+		dir = inv.Truncation.TempDir
+	}
+	out := bashCapture{limits: limits, dir: dir}
+	errOut := bashCapture{limits: limits, dir: dir}
 	result, err := process.Run(ctx, process.Command{
 		Path: "/bin/sh", Args: []string{"-c", args.Command}, Dir: inv.CWD,
 		Env: bashEnvironment(inv), Timeout: budget, Measure: inv.MeasureBash,
@@ -51,7 +55,7 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 		return Output{}, fail("[exit code: -1]\nError executing command: %v", err)
 	}
 	stdout, stderr := bashStreams(&out, &errOut, result.StdoutCut, result.StderrCut)
-	output := Output{budgeted: inv.BashCapture != nil}
+	output := Output{budgeted: true}
 	elapsed := int(result.Elapsed / time.Second)
 	if errors.Is(err, process.ErrTimeout) {
 		text := fmt.Sprintf("[exit code: -1]\nError: Command timed out after %ds (budget %ds).\n"+

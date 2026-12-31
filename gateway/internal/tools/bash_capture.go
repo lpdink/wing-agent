@@ -9,10 +9,9 @@ import (
 	"unicode/utf8"
 )
 
-// BashCaptureLimits sets the shared command budget and per-edge preview limit.
-// A negative MaxLength selects the fallback limit used with truncation disabled.
-type BashCaptureLimits struct {
+type captureLimits struct {
 	MaxLength, KeepChars int
+	perStream            bool
 }
 
 const bashOutputBudget = 24_000
@@ -20,23 +19,24 @@ const disabledCaptureLimit = 8 << 20
 
 var warnDisabledCapture sync.Once
 
-func bashCaptureLimits(limits *BashCaptureLimits) BashCaptureLimits {
+func bashCaptureLimits(limits *Truncation) captureLimits {
 	if limits == nil || limits.MaxLength >= bashOutputBudget {
-		return BashCaptureLimits{MaxLength: bashOutputBudget, KeepChars: bashOutputBudget / 2}
+		return captureLimits{MaxLength: bashOutputBudget, KeepChars: bashOutputBudget / 2}
 	}
-	value := *limits
+	value := captureLimits{MaxLength: limits.MaxLength, KeepChars: limits.KeepChars}
 	if value.MaxLength < 0 {
 		warnDisabledCapture.Do(func() {
 			slog.Warn("tool_result_truncate is disabled; Bash output is still capped", "chars", disabledCaptureLimit)
 		})
 		value.MaxLength = disabledCaptureLimit
+		value.perStream = true
 	}
 	value.KeepChars = min(max(value.KeepChars, 0), value.MaxLength/2)
 	return value
 }
 
 type bashCapture struct {
-	limits  BashCaptureLimits
+	limits  captureLimits
 	dir     string
 	buffer  strings.Builder
 	head    string
@@ -110,7 +110,7 @@ func bashStreams(out, errOut *bashCapture, stdoutCut, stderrCut bool) (string, s
 	errOut.accept(decodeUTF8(errOut.partial))
 	budget := out.limits.MaxLength
 	stdoutBudget, stderrBudget := budget, budget
-	if budget != disabledCaptureLimit {
+	if !out.limits.perStream {
 		stdoutBudget -= min(errOut.chars, budget/2)
 		stderrBudget -= min(out.chars, stdoutBudget)
 	}

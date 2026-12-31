@@ -163,8 +163,8 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 		SessionID: id, CWD: execution.WorkDir, Yolo: execution.Yolo,
 		Media:       execution.Media,
 		OnToolError: func(kind string) { d.Metrics.registry.RecordError("tool", kind) },
-		Images:      toolImageCodec, TempDir: filepath.Join(d.CorePath, "tmp"),
-		Model: model.Name, Vision: model.Spec.Capabilities.Vision, ImageMaxBytes: int64(values.Images.MaxBytes),
+		Images:      toolImageCodec,
+		Model:       model.Name, Vision: model.Spec.Capabilities.Vision, ImageMaxBytes: int64(values.Images.MaxBytes),
 		ImageMaxEdge: int64(values.Images.MaxEdge),
 	}
 	for _, item := range values.Providers {
@@ -191,12 +191,11 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 		GenerationRetry: d.generationRetry(cfg, model.ProviderName),
 	}
 	truncate := values.ToolResultTruncate
-	binding.Invocation.BashCapture = &tools.BashCaptureLimits{MaxLength: -1, KeepChars: truncate.KeepChars}
+	limits := &tools.Truncation{TempDir: filepath.Join(d.CorePath, "tmp"), MaxLength: -1, KeepChars: truncate.KeepChars}
 	if truncate.MaxLength != nil {
-		binding.Invocation.BashCapture.MaxLength = *truncate.MaxLength
-		binding.Truncation = &turn.Truncation{TempDir: invocation.TempDir,
-			MaxLength: *truncate.MaxLength, KeepChars: truncate.KeepChars}
+		limits.MaxLength = *truncate.MaxLength
 	}
+	binding.Invocation.Truncation = limits
 	return binding
 }
 

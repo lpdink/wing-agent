@@ -254,7 +254,10 @@ async def test_bash_reports_unsaved_preview_then_recovers_full_output(
         if previous is not None:
             previous.rename(spills)
     assert preview.startswith("[exit code: 7 |")
-    assert preview.count("行") == 24_000 - 4 and "full result saved to" not in preview
+    assert (
+        preview.count("行") == 24_000 - len("开始结束")
+        and "full result saved to" not in preview
+    )
     assert "\n[stderr] 开始" in preview and preview.endswith("结束")
     assert (
         f"original length: {len(payload)} chars, full result could not be saved to disk."

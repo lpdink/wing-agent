@@ -8,7 +8,7 @@ import (
 )
 
 func TestBashCaptureSpillsUnicodeAndKeepsEndsAcrossWrites(t *testing.T) {
-	capture := bashCapture{limits: BashCaptureLimits{MaxLength: 4, KeepChars: 2}, dir: t.TempDir()}
+	capture := bashCapture{limits: captureLimits{MaxLength: 4, KeepChars: 2}, dir: t.TempDir()}
 	defer capture.discard()
 	for _, chunk := range []string{"a\xe7", "\x95\x8c", "b", "c\xf0", "\x9f\x92", ""} {
 		if n, err := capture.Write([]byte(chunk)); err != nil || n != len(chunk) {
@@ -72,7 +72,7 @@ func TestReadScansTheOpenFileAfterPathReplacement(t *testing.T) {
 func TestBashSpillFailureKeepsPreviewAndRemovesPartialFile(t *testing.T) {
 	for _, stage := range []string{"write", "close"} {
 		t.Run(stage, func(t *testing.T) {
-			capture := bashCapture{limits: BashCaptureLimits{MaxLength: 3, KeepChars: 1}, dir: t.TempDir()}
+			capture := bashCapture{limits: captureLimits{MaxLength: 3, KeepChars: 1}, dir: t.TempDir()}
 			defer capture.discard()
 			if _, err := capture.Write([]byte("前abc")); err != nil {
 				t.Fatal(err)
@@ -99,7 +99,7 @@ func TestBashSpillFailureKeepsPreviewAndRemovesPartialFile(t *testing.T) {
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
 				t.Fatalf("partial spill: %v", err)
 			}
-			if got := (Output{Content: preview, budgeted: true}).ModelText(capture.dir, 3, 1); got != preview {
+			if got := (Output{Content: preview, budgeted: true}).ModelText(&Truncation{TempDir: capture.dir, MaxLength: 3, KeepChars: 1}); got != preview {
 				t.Fatalf("truncated twice: %q", got)
 			}
 		})
@@ -134,24 +134,24 @@ func TestBashSharedBudget(t *testing.T) {
 }
 
 func TestBashPreviewLinesAndLimits(t *testing.T) {
-	limits := bashCaptureLimits(&BashCaptureLimits{MaxLength: 20, KeepChars: 100})
+	limits := bashCaptureLimits(&Truncation{MaxLength: 20, KeepChars: 100})
 	out := bashCapture{limits: limits}
 	out.accept("first line\npart\nlast line")
 	a, _ := bashStreams(&out, &bashCapture{}, false, false)
 	if !strings.HasPrefix(a, "first line\n...") || !strings.HasSuffix(a, "]\nlast line") {
 		t.Fatalf("preview %q", a)
 	}
-	if got := bashCaptureLimits(&BashCaptureLimits{MaxLength: -1, KeepChars: 2}); got.MaxLength != disabledCaptureLimit || got.KeepChars != 2 {
+	if got := bashCaptureLimits(&Truncation{MaxLength: -1, KeepChars: 2}); !got.perStream || got.MaxLength != disabledCaptureLimit || got.KeepChars != 2 {
 		t.Fatal(got)
 	}
-	if got := bashCaptureLimits(&BashCaptureLimits{MaxLength: 24_000, KeepChars: 200}); got.KeepChars != 12_000 {
+	if got := bashCaptureLimits(&Truncation{MaxLength: 24_000, KeepChars: 200}); got.KeepChars != 12_000 {
 		t.Fatal(got)
 	}
 }
 
 func TestRawOutputCannotOptOutOfTruncation(t *testing.T) {
 	out := Output{Content: markerPrefix + strings.Repeat("a", 200)}
-	preview := out.ModelText(t.TempDir(), 10, 5)
+	preview := out.ModelText(&Truncation{TempDir: t.TempDir(), MaxLength: 10, KeepChars: 5})
 	if preview == out.Content || !strings.HasPrefix(preview, "... [\n") || !strings.HasSuffix(preview, "]\naaaaa") {
 		t.Fatal(preview)
 	}
@@ -159,7 +159,7 @@ func TestRawOutputCannotOptOutOfTruncation(t *testing.T) {
 
 func TestOrdinaryPreviewRespectsConfiguredEdges(t *testing.T) {
 	out := Output{Content: strings.Repeat("甲", 1000)}
-	preview := out.ModelText(t.TempDir(), 120, 200)
+	preview := out.ModelText(&Truncation{TempDir: t.TempDir(), MaxLength: 120, KeepChars: 200})
 	if strings.Count(preview, "甲") != 400 {
 		t.Fatal(preview)
 	}
@@ -171,7 +171,7 @@ func TestBashWholeLineCut(t *testing.T) {
 		{"aaaaa\nbbbbx\nM\nycccc\nddddd", "aaaaa", "ddddd"},
 		{"甲乙丙丁戊\n己庚辛壬\n中间部分\n末行保持原样甲乙丙丁", "甲乙丙丁戊\n己庚辛壬", "末行保持原样甲乙丙丁"},
 	} {
-		out := bashCapture{limits: BashCaptureLimits{MaxLength: 20, KeepChars: 10}}
+		out := bashCapture{limits: captureLimits{MaxLength: 20, KeepChars: 10}}
 		for _, r := range tc.input {
 			out.accept(string(r))
 		}
@@ -179,5 +179,18 @@ func TestBashWholeLineCut(t *testing.T) {
 		if !strings.HasPrefix(a, tc.head+"\n...") || !strings.HasSuffix(a, "]\n"+tc.tail) {
 			t.Fatalf("unexpected preview %q", a)
 		}
+	}
+}
+
+func TestBashSafetyLimitIsPerStream(t *testing.T) {
+	limits := bashCaptureLimits(&Truncation{MaxLength: -1, KeepChars: 2})
+	// Keep the same mode with a small ceiling to exercise both paths cheaply.
+	limits.MaxLength = 8
+	out, diagnostic := bashCapture{limits: limits}, bashCapture{limits: limits}
+	out.accept("012345678")
+	diagnostic.accept("12345678")
+	a, b := bashStreams(&out, &diagnostic, false, false)
+	if !strings.HasPrefix(a, "01\n...") || !strings.HasSuffix(a, "\n78") || b != "12345678" {
+		t.Fatalf("bad safety limit %q %q", a, b)
 	}
 }
