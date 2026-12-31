@@ -39,6 +39,7 @@ from typing import IO, Any
 import httpx
 import yaml
 
+from wing_probe._http import local_client
 from wing_probe.provider.script import Script
 from wing_probe.provider.server import FakeProvider
 
@@ -563,9 +564,7 @@ async def wait_for_health(
     配置是不是我这份」的唯一凭据（:meth:`ProbeEnv._verify_identity`）。
     """
     deadline = time.monotonic() + timeout
-    timeout_ctx = httpx.Timeout(HEALTH_REQUEST_TIMEOUT)
-    # trust_env=False：只连 loopback，绕开环境 / 系统代理（见 LOOPBACK_HOSTS）。
-    async with httpx.AsyncClient(timeout=timeout_ctx, trust_env=False) as client:
+    async with local_client(timeout=HEALTH_REQUEST_TIMEOUT) as client:
         while True:
             if process is not None and process.poll() is not None:
                 raise ProbeEnvError(
@@ -832,9 +831,7 @@ class ProbeEnv:
         headers = {"Authorization": f"Bearer {key}"} if key else None
         url = f"{self.gateway_url}/api/settings/get"
         try:
-            async with httpx.AsyncClient(
-                timeout=HEALTH_REQUEST_TIMEOUT, trust_env=False
-            ) as client:
+            async with local_client(timeout=HEALTH_REQUEST_TIMEOUT) as client:
                 response = await client.get(url, headers=headers)
         except httpx.HTTPError as exc:
             if self._process is not None and self._process.poll() is not None:
@@ -1308,9 +1305,7 @@ class ProbeEnv:
         key = self.shutdown_api_key
         headers = {"Authorization": f"Bearer {key}"} if key else None
         try:
-            async with httpx.AsyncClient(
-                timeout=HEALTH_REQUEST_TIMEOUT, trust_env=False
-            ) as client:
+            async with local_client(timeout=HEALTH_REQUEST_TIMEOUT) as client:
                 await client.post(url, json={}, headers=headers)
         except httpx.HTTPError as exc:
             _log.debug("probe shutdown request failed (%s): %s", url, exc)
