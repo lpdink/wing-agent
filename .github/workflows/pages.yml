@@ -38,6 +38,8 @@ jobs:
             fi
           done
           sh -n site/install.sh
+      - name: Test installer offline
+        run: sh scripts/tests/test_install.sh
       - uses: actions/upload-pages-artifact@v4
         with:
           path: site
