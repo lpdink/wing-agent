@@ -99,13 +99,13 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: gateway/go.mod
-          cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
-          cache-dependency-path: gateway/go.sum
+          cache: false
       - &uv
         uses: astral-sh/setup-uv@v6
         if: hashFiles('libs/wing-probe/uv.lock') != ''
         with:
           enable-cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
+          save-cache: false
           cache-dependency-glob: libs/wing-probe/uv.lock
       - &python
         uses: actions/setup-python@v6
@@ -145,10 +145,10 @@ jobs:
           persist-credentials: false
       - &go
         uses: actions/setup-go@v6
+        id: go
         with:
           go-version-file: tools/gateway/go.mod
-          cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
-          cache-dependency-path: tools/gateway/go.sum
+          cache: false
       # The cache version includes the absolute target path. Match probe-check's checkout.
       - name: Keep tools outside the measured checkout
         run: mv tools "$RUNNER_TEMP/tools"
@@ -161,15 +161,28 @@ jobs:
       - name: Checkout merge-base
         if: github.job == 'base'
         run: git checkout --detach "$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
+      # Match probe-check's -trimpath cache using the measured tree's module files.
+      - uses: actions/cache/restore@v5
+        if: &read_build_cache >-
+          needs.resolve.outputs.is_fork == 'false' && hashFiles('gateway/go.mod') != '' &&
+          hashFiles('libs/wing-probe/uv.lock') != ''
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: probe-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('gateway/go.mod', 'gateway/go.sum') }}
       - *uv
       - *python
       - name: Install ripgrep
-        run: command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+        run: |
+          if ! command -v rg && ! sudo apt-get install -y ripgrep; then
+            sudo apt-get update
+            sudo apt-get install -y ripgrep
+          fi
+          rg --version
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        if: >-
-          needs.resolve.outputs.is_fork == 'false' && hashFiles('gateway/go.mod') != '' &&
-          hashFiles('libs/wing-probe/uv.lock') != ''
+        if: *read_build_cache
         with:
           shared-key: probe-cli
           workspaces: . -> target

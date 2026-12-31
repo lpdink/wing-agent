@@ -610,37 +610,44 @@ def test_workflow_dispatch_and_pr_routing() -> None:
         == "${{ needs.resolve.outputs.base_sha }}"
     )
     script = jobs["resolve"]["steps"][0]["with"]["script"]
-    cache_inputs = [
-        step["with"][key]
-        for prefix, key in (
-            ("astral-sh/setup-uv@", "enable-cache"),
-            ("actions/setup-go@", "cache"),
+    actions = {
+        name: {step["uses"]: step for step in jobs[name]["steps"] if "uses" in step}
+        for name in ("selftest", "measure", "base", "head")
+    }
+    for name, steps in actions.items():
+        assert steps["actions/setup-go@v6"]["with"]["cache"] == "false"
+        assert not any(
+            action.startswith(("actions/cache@", "actions/cache/save@"))
+            for action in steps
         )
-        for job in readers
-        for step in jobs[job]["steps"]
-        if step.get("uses", "").startswith(prefix)
-    ]
-    assert len(cache_inputs) == 7
+        assert ("actions/cache/restore@v5" in steps) == (name in ("base", "head"))
+    side = actions["base"]
+    uv = side["astral-sh/setup-uv@v6"]
+    assert uv == actions["selftest"]["astral-sh/setup-uv@v6"]
+    assert uv["with"]["save-cache"] == "false"
+    assert uv["with"]["cache-dependency-glob"] == "libs/wing-probe/uv.lock"
+    restore = side["actions/cache/restore@v5"]
+    assert restore["with"]["path"].splitlines() == ["~/go/pkg/mod", "~/.cache/go-build"]
+    assert restore["with"]["key"] == (
+        "probe-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-"
+        "${{ hashFiles('gateway/go.mod', 'gateway/go.sum') }}"
+    )
+    assert "restore-keys" not in restore["with"]
+    rust = side["Swatinem/rust-cache@v2"]
+    assert rust["if"] == restore["if"]
+    assert rust["with"] == {
+        "shared-key": "probe-cli",
+        "workspaces": ". -> target",
+        "save-if": "false",
+    }
     for name in ("base", "head"):
         job = jobs[name]
         assert job["needs"] == "resolve"
         assert job["env"]["GO_PROBE_STRICT"] == "1"
         assert job["env"]["PROBE_WORKERS"] == "8"
         assert job["env"]["CARGO_INCREMENTAL"] == "0"
-        actions = {step.get("uses"): step for step in job["steps"]}
-        rust = actions["Swatinem/rust-cache@v2"]
-        assert rust["with"] == {
-            "shared-key": "probe-cli",
-            "workspaces": ". -> target",
-            "save-if": "false",
-        }
-        cache_inputs.append("${{ " + rust["if"] + " }}")
-        assert (
-            actions["astral-sh/setup-uv@v6"]["with"]["cache-dependency-glob"]
-            == "libs/wing-probe/uv.lock"
-        )
     node = """
-    const {script, cases, group, cache, branches, conditions} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    const {script, cases, group, branches, conditions, uvCache, uvGuard, buildGuard} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     const assert = require('node:assert/strict');
     const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
     const resolve = new AsyncFunction('context', 'core', 'github', script);
@@ -682,7 +689,14 @@ def test_workflow_dispatch_and_pr_routing() -> None:
           assert.equal(enabled('publish', needs), trusted && !fork, `${eventName} ${target} fork=${fork}`);
           needs.report.outputs.body_id = '';
           assert.equal(enabled('publish', needs), false);
-          for (const expression of cache) assert.equal(compile(expression)(gh, {}, needs, format, () => 'digest'), !fork);
+          const check = (expression, absent) => compile(expression)(gh, {}, needs, format,
+            file => file === absent ? '' : 'digest');
+          assert.equal(check(uvGuard), true);
+          assert.equal(check(uvCache), !fork);
+          assert.equal(check(buildGuard), !fork);
+          assert.equal(check(uvGuard, 'libs/wing-probe/uv.lock'), false);
+          assert.equal(check(buildGuard, 'libs/wing-probe/uv.lock'), false);
+          assert.equal(check(buildGuard, 'gateway/go.mod'), false);
           for (const change of [{head: {...pr.head, sha: 'HEAD'}},
                                  {base: {...pr.base, repo: {full_name: 'other/repo'}}}]) {
             const bad = {...pr, ...change};
@@ -715,7 +729,9 @@ def test_workflow_dispatch_and_pr_routing() -> None:
                 "script": script,
                 "cases": cases,
                 "group": config["concurrency"]["group"],
-                "cache": cache_inputs,
+                "uvCache": uv["with"]["enable-cache"],
+                "uvGuard": "${{ " + uv["if"] + " }}",
+                "buildGuard": "${{ " + restore["if"] + " }}",
                 "branches": branches,
                 "conditions": {
                     name: jobs[name]["if"] for name in (*readers, "publish")
@@ -962,6 +978,11 @@ def test_workflow_measures_each_tree_and_preserves_failures(tmp_path: Path) -> N
     steps = {step.get("name"): step for step in jobs["base"]["steps"]}
     detach = steps["Checkout merge-base"]
     assert detach["if"] == "github.job == 'base'"
+    side_steps = jobs["base"]["steps"]
+    assert any(
+        step.get("uses") == "actions/cache/restore@v5"
+        for step in side_steps[side_steps.index(detach) + 1 :]
+    )
     measure = steps["Measure pinned Go coverage"]
     assert measure["env"]["SIDE"] == "${{ github.job }}"
     assert jobs["selftest"]["steps"][0]["with"]["ref"] == "${{ github.workflow_sha }}"
