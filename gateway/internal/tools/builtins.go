@@ -69,8 +69,8 @@ submit or cancel.`, Params: []Param{
 Bash syntax. timeout is in seconds (default 120). Returns exit status, stdout and stderr.
 
 WING_SESSION_ID identifies this session. When available, WING_MODEL_ID (configured ID) and
-WING_MODEL_NAME (upstream name) identify the calling model. WING_WORKSPACE is the working
-directory. For multi-agent orchestration, see wing run --help.`, Params: []Param{
+WING_MODEL_NAME (upstream name) identify the calling model. WING_WORKSPACE, when set, is the
+starting directory. For multi-agent orchestration, see wing run --help.`, Params: []Param{
 			{Name: "command", Type: "string"},
 			{Name: "timeout", Type: "integer", Default: json.RawMessage(`120`)},
 			{Name: "description", Type: "string", Description: "简要说明本次工具调用的目的，控制在20个字以内", Default: json.RawMessage(`""`)},

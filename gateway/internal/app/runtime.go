@@ -181,7 +181,7 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 		invocation.ModelProviders = append(invocation.ModelProviders, entry)
 	}
 	binding := turn.Binding{
-		Model: model.Name, Provider: model.ProviderName, Logger: d.Logger,
+		Model: model.Name, Provider: model.ProviderName, IdentifyModel: cfg.Identify, Logger: d.Logger,
 		Thinking: execution.Thinking, Effort: execution.Effort, System: execution.System, SystemCache: execution.SystemCache,
 		Declarations: execution.Declarations, Invocation: invocation,
 		Media: provider.MediaAccess{Read: execution.Media.Read, Path: execution.Media.Path},

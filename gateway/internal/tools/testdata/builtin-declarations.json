@@ -64,7 +64,7 @@
   },
   {
     "name": "Bash",
-    "description": "Run a command via /bin/sh -c in a fresh shell in the workspace. Invoke bash explicitly for\nBash syntax. timeout is in seconds (default 120). Returns exit status, stdout and stderr.\n\nWING_SESSION_ID identifies this session. When available, WING_MODEL_ID (configured ID) and\nWING_MODEL_NAME (upstream name) identify the calling model. WING_WORKSPACE is the working\ndirectory. For multi-agent orchestration, see wing run --help.",
+    "description": "Run a command via /bin/sh -c in a fresh shell in the workspace. Invoke bash explicitly for\nBash syntax. timeout is in seconds (default 120). Returns exit status, stdout and stderr.\n\nWING_SESSION_ID identifies this session. When available, WING_MODEL_ID (configured ID) and\nWING_MODEL_NAME (upstream name) identify the calling model. WING_WORKSPACE, when set, is the\nstarting directory. For multi-agent orchestration, see wing run --help.",
     "parameters": {
       "type": "object",
       "properties": {
