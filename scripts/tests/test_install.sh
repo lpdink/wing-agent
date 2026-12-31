@@ -15,14 +15,14 @@ mkdir tools fixtures home
 for tool in sh perl unzip sed mktemp mkdir rm chmod cp; do
     ln -s "$(command -v "$tool")" "tools/$tool"
 done
-ln -s "$(command -v ln)" tools/real-ln
+real_ln=$(command -v ln)
 cat > tools/ln <<'STUB'
 #!/bin/sh
 set -eu
 if [ "$CASE" = collision ] && [ "${1##*/}" = wing ]; then
     printf 'concurrent' > "$WING_HOME/bin/wing"
 fi
-exec real-ln "$@"
+exec "$REAL_LN" "$@"
 STUB
 cat > tools/uname <<'STUB'
 #!/bin/sh
@@ -115,7 +115,7 @@ root="$work/home/wing's [test]"
 invoke_installer() {
     interpreter=$1
     shift
-    cat "$installer" | env -i PATH="$work/tools" CASE="$case_name" HOME="$work/home" WING_HOME="$root" \
+    cat "$installer" | env -i PATH="$work/tools" REAL_LN="$real_ln" CASE="$case_name" HOME="$work/home" WING_HOME="$root" \
         WING_SESSIONS_PATH="$work/sessions" "$@" "$interpreter" -s -- ${version+"$version"}
 }
 run_install() {
