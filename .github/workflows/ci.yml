@@ -73,50 +73,68 @@ jobs:
         run: python3 scripts/ci/patch_coverage.py --selftest
 
   # ── Rust: format + clippy + test (with a coverage gate) ──────
-  rust-check:
-    outputs:
-      artifact_id: ${{ steps.upload_rust.outputs.artifact-id }}
-    name: Rust Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+  # 普通构建和插桩构建分别缓存依赖。stable 上 doctests 仍用普通构建。
+  rust-static:
+    name: Rust lint and doctests${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
     if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     env:
-      # 每次都是干净 checkout，增量产物不会跨 run 复用（rust-cache 存缓存前会丢掉
-      # incremental 目录），开着只是白付构建时间与缓存体积。cargo 在 CI 环境下本就
-      # 不传 -C incremental，这里显式写死，免得依赖那条环境检测。
       CARGO_INCREMENTAL: "0"
-
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
+        id: checkout
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cargo fmt and clippy (all targets)
+        run: make check-rust
+
+      - name: Cargo doctests
+        run: cargo test --workspace --doc
+
+  rust-coverage:
+    name: Rust coverage${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+      artifact_id: ${{ steps.upload_rust.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          # llvm-tools-preview 是 cargo-llvm-cov 的运行时依赖（llvm-profdata / llvm-cov）。
-          components: rustfmt, clippy, llvm-tools-preview
+          components: llvm-tools-preview
 
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
 
-      - name: Cargo fmt and clippy (all targets)
-        run: make check-rust
-
-      # 与本地默认命令不同：这里必须用插桩构建，覆盖率产物供增量门禁与评论复用。
-      # 插桩构建落在 target/llvm-cov-target/（独立于普通构建产物，互不失效）。
       - name: Cargo test (instrumented)
-        run: make test-rust-cov
+        run: make test-rust-instrumented
 
-      # 覆盖率产物（供 coverage-report job 渲染 PR 评论）：测试挂掉时也要导。
-      # 只读既有 profraw 生成报告，不重跑测试；--summary-only 去掉 segments 明细
-      # （16MB → 91KB，评论只需要 totals 与每文件 summary）。
+      # 即使测试失败也从本轮 profraw 导出评论摘要与增量门禁所需的逐行数据。
       - name: Export coverage JSON
         if: always()
         run: cargo llvm-cov report --json --summary-only --output-path coverage-rust.json
@@ -140,6 +158,29 @@ jobs:
             patch-rust.json
           if-no-files-found: warn
           retention-days: 14
+
+  # 保留 required check 和评论接口。任一路失败仍要透传本轮已有的报告。
+  rust-check:
+    name: Rust Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    needs: [rust-static, rust-coverage]
+    if: always() && (github.event.action != 'edited' || github.event.changes.base.ref.from)
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ needs.rust-coverage.outputs.artifact_id }}
+    steps:
+      - name: Require both Rust jobs on the same revision
+        env:
+          STATIC_RESULT: ${{ needs.rust-static.result }}
+          COVERAGE_RESULT: ${{ needs.rust-coverage.result }}
+          STATIC_SHA: ${{ needs.rust-static.outputs.sha }}
+          COVERAGE_SHA: ${{ needs.rust-coverage.outputs.sha }}
+        run: |
+          echo "Rust lint and doctests $STATIC_RESULT ($STATIC_SHA)"
+          echo "Rust coverage $COVERAGE_RESULT ($COVERAGE_SHA)"
+          test "$STATIC_RESULT" = success
+          test "$COVERAGE_RESULT" = success
+          test -n "$STATIC_SHA"
+          test "$STATIC_SHA" = "$COVERAGE_SHA"
 
   go-static:
     name: Go Static${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}

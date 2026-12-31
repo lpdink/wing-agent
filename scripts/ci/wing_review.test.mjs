@@ -147,7 +147,8 @@ function ciRun({ event = 'pull_request', action, changes, pull = pr, run = '42',
   };
 }
 
-const gates = ['Python Check', 'Rust Check', 'Go Static', 'Go Race', 'Go Coverage', 'Go Check', 'Probe Check'];
+const gates = ['Python Check', 'Rust lint and doctests', 'Rust coverage', 'Rust Check',
+  'Go Static', 'Go Race', 'Go Coverage', 'Go Check', 'Probe Check'];
 const checks = [...gates, 'Coverage Report', 'Update Coverage Comment'];
 
 test('ordinary PR edits skip all jobs without cancelling CI or replacing required checks', () => {
@@ -190,10 +191,11 @@ test('CI runs one strict Go probe, SDK tests, race and both patch gates against 
   assert.ok(commands.includes('make test-python'));
   assert.ok(commands.includes('make test-go-race GO_TEST_ARGS=-count=1'));
   assert.ok(commands.includes('make test-go-cov GO_TEST_ARGS=-count=1'));
-  assert.ok(commands.includes('make test-rust-cov'));
+  assert.ok(commands.includes('make test-rust-instrumented'));
+  assert.ok(commands.includes('cargo test --workspace --doc'));
   assert.ok(commands.includes('python3 scripts/ci/patch_coverage_go_report_test.py'));
   assert.doesNotMatch(JSON.stringify(jobs), /coverage-python|patch-python|develop-v2|WING_TEST_PYTHON/);
-  for (const [lang, id] of [['go', 'go-coverage'], ['rust', 'rust-check']]) {
+  for (const [lang, id] of [['go', 'go-coverage'], ['rust', 'rust-coverage']]) {
     const gate = ci.jobs[id].steps.find(s => s.run?.includes(`make patch-cov-${lang}`));
     assert.equal(gate.env.PATCH_BASE, '${{ github.event.pull_request.base.sha }}');
     assert.equal(ci.jobs[id].steps[0].with.ref, '${{ inputs.ref || github.sha }}');
@@ -298,6 +300,50 @@ test('Go Check forwards coverage evidence even when another Go job fails', () =>
     assert.equal(upload.with['if-no-files-found'], missing);
     assert.equal(upload['continue-on-error'], missing === 'warn' ? 'true' : undefined);
   }
+});
+
+test('Rust Check requires both builds and forwards coverage even after failure', () => {
+  const lint = ci.jobs['rust-static'];
+  const coverage = ci.jobs['rust-coverage'];
+  const gate = ci.jobs['rust-check'];
+  for (const build of [lint, coverage]) {
+    const [checkout] = build.steps;
+    assert.equal(checkout.with.ref, '${{ inputs.ref || github.sha }}');
+    assert.equal(checkout.with['persist-credentials'], 'false');
+    assert.equal(build.outputs.sha, '${{ steps.checkout.outputs.commit }}');
+    assert.equal(checkout.id, 'checkout');
+    assert.ok(build.steps.every(step => !step['continue-on-error']));
+  }
+  assert.deepEqual(lint.steps.filter(s => s.run).map(s => s.run), ['make check-rust', 'cargo test --workspace --doc']);
+  assert.equal(coverage.steps[0].with['fetch-depth'], '0');
+  const [instrument, summary, patch, upload] = coverage.steps.slice(-4);
+  assert.equal(instrument.run, 'make test-rust-instrumented');
+  assert.equal(summary.if, 'always()');
+  assert.equal(summary.run, 'cargo llvm-cov report --json --summary-only --output-path coverage-rust.json');
+  assert.equal(patch.if, "always() && github.event_name == 'pull_request'");
+  assert.equal(patch.run, 'make patch-cov-rust');
+  assert.equal(upload.if, 'always()');
+  assert.equal(upload.id, 'upload_rust');
+  assert.equal(upload.with.path.trim(), 'coverage-rust.json\npatch-rust.json');
+  assert.equal(coverage.outputs.artifact_id, '${{ steps.upload_rust.outputs.artifact-id }}');
+  assert.equal(gate.outputs.artifact_id, '${{ needs.rust-coverage.outputs.artifact_id }}');
+  assert.deepEqual(gate.needs, ['rust-static', 'rust-coverage']);
+  assert.match(gate.if, /^always\(\) &&/);
+  const [check] = gate.steps;
+  assert.deepEqual(check.env, {
+    STATIC_RESULT: '${{ needs.rust-static.result }}', COVERAGE_RESULT: '${{ needs.rust-coverage.result }}',
+    STATIC_SHA: '${{ needs.rust-static.outputs.sha }}', COVERAGE_SHA: '${{ needs.rust-coverage.outputs.sha }}',
+  });
+  const run = overrides => execFileSync('bash', ['-e', '-c', check.run], { env: {
+    STATIC_RESULT: 'success', COVERAGE_RESULT: 'success', STATIC_SHA: 'abc', COVERAGE_SHA: 'abc', ...overrides,
+  } });
+  run({});
+  for (const status of ['failure', 'cancelled', 'skipped', '']) {
+    assert.throws(() => run({ STATIC_RESULT: status }));
+    assert.throws(() => run({ COVERAGE_RESULT: status }));
+  }
+  assert.throws(() => run({ STATIC_SHA: 'def' }));
+  assert.throws(() => run({ STATIC_SHA: '', COVERAGE_SHA: '' }));
 });
 
 test('publish coverage from the trusted base client only for the same open PR revision', async () => {
