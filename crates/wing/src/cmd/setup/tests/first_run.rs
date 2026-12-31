@@ -231,3 +231,37 @@ async fn retry_only_adopts_a_fingerprint_after_a_confirmed_write() {
         assert_eq!(backend.sets()[1].base.as_deref(), Some(base));
     }
 }
+
+#[tokio::test]
+async fn switching_presets_discards_old_fields_and_redacts_the_new_key_in_warnings() {
+    let mut backend = fresh();
+    let mut reply = saved_response(true, "fp-2", true, vec![]);
+    reply.warnings.push("check sample-key".into());
+    backend.set = FakeSet::Saved(reply);
+    let mut events = vec![
+        enter(),
+        paste("https://old.example.test"),
+        enter(),
+        paste("old-key"),
+        enter(),
+        paste("old-model"),
+        key(KeyCode::Esc),
+        key(KeyCode::Esc),
+        key(KeyCode::Esc),
+        key(KeyCode::Up),
+    ];
+    events.extend(fill());
+    let (outcome, terminal) = run(&backend, &mut AppConfig::default(), events).await;
+    assert_eq!(outcome, SetupOutcome::Ready);
+    let sets = backend.sets();
+    assert_eq!(sets.len(), 1);
+    let provider = &sets[0].document["providers"][0];
+    assert_eq!(provider["base_url"], "https://api.deepseek.com");
+    assert_eq!(provider["api_key"], "sample-key");
+    assert_eq!(provider["models"][0]["name"], "my-model");
+    let text = screen(&terminal);
+    assert!(
+        text.contains("check •••") && !text.contains("sample-key"),
+        "{text}"
+    );
+}

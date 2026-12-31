@@ -971,3 +971,36 @@ async fn changing_session_or_resetting_the_draft_discards_unfinished_first_send_
         assert!(runner.app.first_send.is_none());
     }
 }
+
+#[tokio::test]
+async fn settings_tools_report_a_disconnect_and_fetch_the_catalog_on_retry() {
+    use crate::shared::panels::settings::test_support::tool_catalog;
+    let gateway = FakeGateway::start_with_session_handler(|path, _| {
+        (path == "/api/tools").then(|| (200, serde_json::to_string(&tool_catalog()).unwrap()))
+    })
+    .await;
+    let mut runner = Runner::connect(&gateway, test_app()).await;
+    let transport = runner.transport.take();
+    let first = uuid::Uuid::new_v4();
+    runner.execute(AppIntent::FetchSettingsTools(first)).await;
+    assert!(matches!(
+        wait_for_receipt(&mut runner.rx).await.payload,
+        FetchPayload::SettingsTools(id, None) if id == first
+    ));
+
+    runner.transport = transport;
+    let retry = uuid::Uuid::new_v4();
+    runner.execute(AppIntent::FetchSettingsTools(retry)).await;
+    let FetchPayload::SettingsTools(id, Some(catalog)) =
+        wait_for_receipt(&mut runner.rx).await.payload
+    else {
+        panic!("expected a tool catalog after reconnecting");
+    };
+    assert_eq!(id, retry);
+    assert!(
+        catalog
+            .tools
+            .iter()
+            .any(|tool| tool.ref_field == "lab.Lookup" && tool.llm_name == "LookupDocs")
+    );
+}
