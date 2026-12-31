@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Two clients. One sky. · Wing session replay</title>
+  <meta name="description" content="Disconnect both clients before Wing edits sky.json. Replay five steps captured on a real gateway with a scripted provider.">
+  <link rel="canonical" href="https://lpdink.github.io/wing-agent/replay/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Two clients. One sky. · Wing session replay">
+  <meta property="og:url" content="https://lpdink.github.io/wing-agent/replay/">
+  <meta property="og:image" content="https://raw.githubusercontent.com/lpdink/wing-agent/develop/assets/social-preview.png">
+  <link rel="icon" href="../art/icon-16.png" sizes="16x16">
+  <link rel="icon" href="../art/icon-32.png" sizes="32x32">
+  <link rel="stylesheet" href="replay.css">
+  <script defer src="replay.js"></script>
+</head>
+<body>
+  <main>
+    <header class="row">
+      <a class="back inline" href="../#handoff" aria-label="Back to Wing handoff">
+        ← <img src="../art/mark-light.svg" width="34" height="34" alt="">
+        <img src="../art/wordmark-light.svg" width="96" height="38" alt="Wing">
+      </a>
+      <button class="ghost" id="trace" hidden><svg viewBox="0 0 24 24"><path d="M7 7l-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>View events</button>
+    </header>
+    <h1>Two clients. <span>One sky.</span></h1>
+    <p class="intro">Start in A, take over in B, then disconnect both. Watch Wing finish the edit.</p>
+    <noscript>This replay needs JavaScript. Both clients disconnected before Wing edited sky.json. Each rejoined with the same eight messages and file diff.</noscript>
+    <section hidden class="stage" aria-label="Session replay">
+      <div class="scene"><canvas aria-hidden="true"></canvas><div class="file"><b>sky.json</b><code></code></div></div>
+      <div class="gateway row"><div class="inline"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><path d="M6 6.5h1m-1 11h1"/></svg>wing-gateway <span class="sid">/ one-sky</span></div><span class="status"></span></div>
+      <div class="terminals"></div>
+      <div class="controls">
+        <nav aria-label="Jump to a replay step"></nav>
+        <div class="row caption"><p id="note" role="status"></p><div class="actions inline"><button id="play" class="ghost" title="Play all" aria-label="Play all"></button><button id="next"></button></div></div>
+      </div>
+    </section>
+    <footer class="fine"><b>Scripted provider · Real gateway · Replay</b><span>Two local WebSocket clients · Illustrated views</span></footer>
+    <dialog aria-labelledby="eventTitle">
+      <div class="row"><h2 id="eventTitle">Captured events</h2><button id="close" class="ghost" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+      <p id="context"></p>
+      <p>One isolated gateway at <code id="commit"></code>. Two WebSocket connections on one machine. The provider scripted the words and tool requests. Wing ran <code>Read</code> and <code>Edit</code>. Selected fields only. Timing and scenery are illustrative.</p>
+      <div class="eyebrow" id="source"></div>
+      <pre tabindex="0" aria-labelledby="source"></pre>
+    </dialog>
+  </main>
+  <script id="capture" type="application/json">
+    {
+      "gateway": {
+        "version": "v0.11.0-18-gd806fa30",
+        "commit": "d806fa3"
+      },
+      "session_id": "one-sky",
+      "shared": [
+        {
+          "type": "turn_started",
+          "session_id": "one-sky",
+          "request_id": "look"
+        },
+        {
+          "type": "tool_call",
+          "session_id": "one-sky",
+          "request_id": "look",
+          "tool_name": "Read",
+          "tool_args": {
+            "path": "sky.json"
+          },
+          "tool_call_id": "count"
+        },
+        {
+          "type": "tool_call_result",
+          "session_id": "one-sky",
+          "request_id": "look",
+          "tool_name": "Read",
+          "tool_args": {
+            "path": "sky.json"
+          },
+          "tool_call_id": "count",
+          "tool_success": true
+        },
+        {
+          "type": "text",
+          "session_id": "one-sky",
+          "request_id": "look",
+          "content": "42"
+        },
+        {
+          "type": "text",
+          "session_id": "one-sky",
+          "request_id": "look",
+          "content": " stars."
+        },
+        {
+          "type": "text",
+          "session_id": "one-sky",
+          "request_id": "look",
+          "content": " Zero"
+        },
+        {
+          "type": "text",
+          "session_id": "one-sky",
+          "request_id": "look",
+          "content": " gulls."
+        },
+        {
+          "type": "turn_result",
+          "session_id": "one-sky",
+          "request_id": "look",
+          "subtype": "success",
+          "result": "42 stars. Zero gulls."
+        },
+        {
+          "type": "done",
+          "session_id": "one-sky",
+          "request_id": "look"
+        }
+      ],
+      "bOnly": [
+        {
+          "type": "turn_started",
+          "session_id": "one-sky",
+          "request_id": "launch"
+        },
+        {
+          "type": "text",
+          "session_id": "one-sky",
+          "request_id": "launch",
+          "content": "Adding one."
+        }
+      ],
+      "midA": {
+        "type": "sync_session",
+        "session_id": "one-sky",
+        "status": "working",
+        "uncommitted_tools": [],
+        "uncommitted": {
+          "role": "assistant",
+          "content": "Adding one."
+        },
+        "events": [],
+        "messages": [
+          {
+            "role": "user",
+            "content": "How many gulls in sky.json?"
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "count",
+                "name": "Read",
+                "arguments": {
+                  "path": "sky.json"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "count",
+            "tool_success": true
+          },
+          {
+            "role": "assistant",
+            "content": "42 stars. Zero gulls.",
+            "turn_result": {
+              "is_error": false
+            }
+          },
+          {
+            "role": "user",
+            "content": "Add one."
+          }
+        ]
+      },
+      "files": {
+        "before": "{\"stars\":42,\"gulls\":0}",
+        "after": "{\"stars\":42,\"gulls\":1}"
+      },
+      "rejoined": {
+        "type": "sync_session",
+        "session_id": "one-sky",
+        "status": "idle",
+        "uncommitted_tools": [],
+        "events": [
+          {
+            "type": "diff_content",
+            "request_id": "launch",
+            "session_id": "one-sky",
+            "tool_call_id": "fly",
+            "old_text": "{\"stars\":42,\"gulls\":0}",
+            "new_text": "{\"stars\":42,\"gulls\":1}"
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "How many gulls in sky.json?"
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "count",
+                "name": "Read",
+                "arguments": {
+                  "path": "sky.json"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "count",
+            "tool_success": true
+          },
+          {
+            "role": "assistant",
+            "content": "42 stars. Zero gulls.",
+            "turn_result": {
+              "is_error": false
+            }
+          },
+          {
+            "role": "user",
+            "content": "Add one."
+          },
+          {
+            "role": "assistant",
+            "content": "Adding one.",
+            "tool_calls": [
+              {
+                "id": "fly",
+                "name": "Edit",
+                "arguments": {
+                  "path": "sky.json",
+                  "old_string": "\"gulls\":0",
+                  "new_string": "\"gulls\":1"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "fly",
+            "tool_success": true,
+            "content": "edit: ok @ line 1\n  replaced: 1 → 1 lines\n  file: 1 → 1 lines"
+          },
+          {
+            "role": "assistant",
+            "content": "One gull in flight.",
+            "turn_result": {
+              "is_error": false
+            }
+          }
+        ]
+      }
+    }
+  </script>
+</body>
+</html>
