@@ -92,6 +92,14 @@ pub enum Appearance {
 }
 
 impl Appearance {
+    /// The preset accent before any user override.
+    pub(crate) const fn default_accent(self) -> Color {
+        match self {
+            Self::Dark => Color::Rgb(0x3a, 0xc6, 0xe0),
+            Self::Light => Color::Rgb(0x0e, 0x74, 0x90),
+        }
+    }
+
     /// Express "quieter than the surrounding text" for this palette.
     ///
     /// `Modifier::DIM` pushes the glyph toward the background: on a dark
@@ -137,7 +145,7 @@ impl ColorPreset {
         match self {
             // Defensive: `Auto` is resolved before `base` is called.
             Self::Auto | Self::Dark => ThemePalette {
-                accent: Color::Rgb(0x3a, 0xc6, 0xe0),
+                accent: Appearance::Dark.default_accent(),
                 text: Color::Rgb(0xe6, 0xea, 0xf2),
                 thinking: Color::Rgb(0xa5, 0xae, 0xc1),
                 tool_result: Color::Rgb(0x87, 0x91, 0xa7),
@@ -163,7 +171,7 @@ impl ColorPreset {
                 syntax: SyntaxTheme::Dark,
             },
             Self::Light => ThemePalette {
-                accent: Color::Rgb(0x0e, 0x74, 0x90),
+                accent: Appearance::Light.default_accent(),
                 text: Color::Rgb(0x1f, 0x23, 0x28),
                 thinking: Color::Rgb(0x4b, 0x55, 0x63),
                 tool_result: Color::Rgb(0x57, 0x60, 0x6a),

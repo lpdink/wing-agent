@@ -61,11 +61,10 @@ use crate::ui::settings::SettingsOverlay;
 use crate::ui::settings::anchors_viewport_rows;
 use crate::ui::settings::has_anchor_column;
 use crate::ui::settings::tree_viewport_rows;
-use crate::ui::shimmer::to_rgb;
 use crate::ui::welcome::art;
-use crate::ui::welcome::sprite;
+use crate::ui::welcome::idle_gull_lines;
 use crate::ui::welcome::wordmark;
-use crate::ui::welcome::{ART_GAP, ART_TERM_ROWS, PERCHED_TOP_PAD};
+use crate::ui::welcome::{ART_GAP, ART_TERM_ROWS};
 
 /// `sysexits.h` 的 `EX_CONFIG`：让编排器判别"这是配置问题不是网络问题"。
 pub(crate) const EX_CONFIG: u8 = 78;
@@ -76,7 +75,7 @@ const READY_DWELL: Duration = Duration::from_millis(800);
 /// 双击 `Ctrl+C` 的窗口（与 `App::handle_quit_key` 同口径）。
 const QUIT_DOUBLE_PRESS: Duration = Duration::from_millis(500);
 
-/// 背板高度：幼燕 13 行 + 说明行 1 行。
+/// 背板高度：海鸥 13 行 + 说明行 1 行。
 const BACKPLATE_ROWS: u16 = ART_TERM_ROWS as u16 + 1;
 
 /// 背板 + 面板都放得下的最小高度（14 + 面板 ≥14）；再矮背板让位（小终端里功能优先）。
@@ -645,7 +644,7 @@ impl SetupEvents for TerminalEvents {
 // 画面
 // ===========================================================================
 
-/// 一帧：背板（幼燕 + wordmark + 状态行）+ 面板（`panel_open = false` 时只有背板）。
+/// 一帧：背板（海鸥 + wordmark + 状态行）+ 面板（`panel_open = false` 时只有背板）。
 fn draw_setup_frame<B: Backend>(
     terminal: &mut Terminal<B>,
     panel: &mut SettingsPanel,
@@ -691,7 +690,7 @@ fn draw_setup_frame<B: Backend>(
 /// 背板（上 14 行）、面板（其余）与状态行（恒有）的切分。
 ///
 /// 状态行是**唯一**会说话的地方：保存回执、就绪、Ctrl+C 提示都在那里 —— 放得下时它是
-/// 背板的最后一行，放不下时（窄 / 矮）就从面板手里拿一行，绝不被整条丢掉。背板（幼燕 +
+/// 背板的最后一行，放不下时（窄 / 矮）就从面板手里拿一行，绝不被整条丢掉。背板（海鸥 +
 /// wordmark）纯粹是门面，空间不够时先让它退场。
 fn split_setup_areas(area: Rect) -> (Option<Rect>, Rect, Rect) {
     // 一行的状态行（高度 0 的终端里退化为 0 行）。
@@ -710,7 +709,7 @@ fn split_setup_areas(area: Rect) -> (Option<Rect>, Rect, Rect) {
             height: area.height - BACKPLATE_ROWS,
             ..area
         };
-        // 背板里状态行是它的最后一行（`draw_backplate` 画幼燕与 wordmark，状态行照旧）。
+        // 背板里状态行是它的最后一行（`draw_backplate` 画海鸥与 wordmark，状态行照旧）。
         let note = Rect {
             y: area.y + BACKPLATE_ROWS - 1,
             height: 1,
@@ -736,25 +735,22 @@ fn draw_note(frame: &mut Frame, area: Rect, palette: &ThemePalette, note: &Note)
     frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), area);
 }
 
-/// 背板：幼燕 + wordmark 居中（状态行由 `draw_note` 单独画）。
+/// 背板：海鸥 + wordmark 居中（状态行由 `draw_note` 单独画）。
 fn draw_backplate(frame: &mut Frame, area: Rect, palette: &ThemePalette) {
     frame.render_widget(Clear, area);
-    let accent = to_rgb(palette.accent);
     let wordmark_cols = wordmark::Size::Compact.columns();
     let art_width = art::PERCHED_IDLE_COLS + ART_GAP + wordmark_cols;
 
     if area.width as usize >= art_width {
         let x = area.x + (area.width - art_width as u16) / 2;
-        draw_swallow(
-            frame,
+        frame.render_widget(
+            Paragraph::new(idle_gull_lines(palette)),
             Rect::new(
                 x,
                 area.y,
                 art::PERCHED_IDLE_COLS as u16,
                 ART_TERM_ROWS as u16,
             ),
-            accent,
-            palette.appearance,
         );
         draw_wordmark(
             frame,
@@ -766,19 +762,6 @@ fn draw_backplate(frame: &mut Frame, area: Rect, palette: &ThemePalette) {
         let x = area.x + (area.width - wordmark_cols as u16) / 2;
         draw_wordmark(frame, x, area.y, palette.appearance);
     }
-}
-
-/// 幼燕（站姿，定格）：与 `ui::welcome` 的待机帧同一份网格与留白，逐帧重画。
-fn draw_swallow(
-    frame: &mut Frame,
-    area: Rect,
-    accent: sprite::Rgb,
-    appearance: crate::config::Appearance,
-) {
-    let mut padded: Vec<&str> = vec![""; PERCHED_TOP_PAD];
-    padded.extend_from_slice(art::PERCHED_IDLE);
-    let lines = sprite::lines_padded(&padded, accent, 0, 0, ART_TERM_ROWS, appearance);
-    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// 向导背板使用定格的紧凑字标。
@@ -1407,22 +1390,22 @@ mod tests {
             .count();
         assert!(
             half_blocks > 100,
-            "幼燕 + wordmark 的半格像素太少：{half_blocks}"
+            "海鸥 + wordmark 的半格像素太少：{half_blocks}"
         );
-        // 幼燕品牌色（羽白）只可能来自帧数据。
+        // 海鸥的羽白只可能来自帧数据。
         assert!(
             buffer
                 .content
                 .iter()
-                .any(|cell| cell.fg == Color::Rgb(247, 249, 252)),
-            "背板上没有幼燕的羽白像素"
+                .any(|cell| cell.fg == Color::Rgb(255, 254, 244)),
+            "背板上没有海鸥的羽白像素"
         );
     }
 
     #[test]
-    fn backplate_centres_the_wordmark_and_adds_the_swallow_at_sixty_three_columns() {
+    fn backplate_centres_the_wordmark_and_adds_the_gull_at_sixty_three_columns() {
         let palette = ThemePalette::default();
-        for (width, cursor_x, swallow) in [(62, 43, false), (63, 60, true)] {
+        for (width, cursor_x, gull) in [(62, 43, false), (63, 60, true)] {
             let mut terminal = Terminal::new(TestBackend::new(width, BACKPLATE_ROWS)).unwrap();
             terminal
                 .draw(|frame| draw_backplate(frame, frame.area(), &palette))
@@ -1432,13 +1415,47 @@ mod tests {
                 buffer
                     .content
                     .iter()
-                    .any(|cell| cell.fg == Color::Rgb(247, 249, 252)),
-                swallow
+                    .any(|cell| cell.fg == Color::Rgb(255, 254, 244)),
+                gull
             );
             for x in cursor_x..cursor_x + 3 {
                 let cell = &buffer[(x, 7)];
                 assert_eq!(cell.symbol(), "▀");
                 assert_eq!(cell.fg, Color::Rgb(199, 255, 174));
+            }
+        }
+    }
+
+    #[test]
+    fn backplate_keeps_the_blue_goggles_under_the_accent() {
+        for (preset, highlight, blue) in [
+            (
+                ColorPreset::Dark,
+                Color::Rgb(72, 231, 255),
+                Color::Rgb(72, 139, 223),
+            ),
+            (
+                ColorPreset::Light,
+                Color::Rgb(35, 213, 250),
+                Color::Rgb(52, 121, 210),
+            ),
+        ] {
+            for (accent, expected) in [
+                (None, highlight),
+                (Some("#010203".into()), Color::Rgb(1, 2, 3)),
+            ] {
+                let palette = ThemePalette::from_config(&crate::config::ColorsConfig {
+                    preset,
+                    accent,
+                    ..Default::default()
+                });
+                let mut terminal = Terminal::new(TestBackend::new(63, BACKPLATE_ROWS)).unwrap();
+                terminal
+                    .draw(|frame| draw_backplate(frame, frame.area(), &palette))
+                    .unwrap();
+                // 恰好放下整块时，左镜片 x=19的上下半格分别是高光和蓝色。
+                let lens = &terminal.backend().buffer()[(19, 2)];
+                assert_eq!((lens.symbol(), lens.fg, lens.bg), ("▀", expected, blue));
             }
         }
     }
@@ -2062,7 +2079,7 @@ mod tests {
             json!({"gateway": {"enabled": true}})
         );
 
-        // (b) 下一帧按新尺寸画：80×24 ⇒ 背板（幼燕 / wordmark）让位，状态行还在。
+        // (b) 下一帧按新尺寸画：80×24 ⇒ 背板（海鸥 / wordmark）让位，状态行还在。
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer.area, Rect::new(0, 0, 80, 24), "缓冲跟着新尺寸");
         let screen = buffer_text(&buffer);

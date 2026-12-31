@@ -1,4 +1,4 @@
-//! 幼燕的动作规划器 —— 纯 deadline 状态机，无定时器、无 I/O。
+//! 海鸥的动作规划器 —— 纯 deadline 状态机，无定时器、无 I/O。
 //!
 //! 语义借鉴 dsh 的像素鲸鱼（`whaleIdle.ts`）：**每个动作族是独立的一条平面**
 //! （眨眼 / 抖翅 / 跳各管各的 deadline），所以"眨眼落在抖翅中途"是天然成立的，
@@ -57,7 +57,7 @@ pub enum PerchedFrame {
     Flutter2,
 }
 
-/// 欢迎屏幼燕的这一帧该画什么。
+/// 欢迎屏海鸥的这一帧该画什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pose {
     /// 待机：站姿 chibi。`lift` = 上抬的像素行（0 站定 / 1 呼吸半格 / 2 跳起）。
