@@ -26,11 +26,14 @@ func TestBuiltinDeclarations(t *testing.T) {
 	if len(missing) != 0 {
 		t.Fatalf("missing tools: %v", missing)
 	}
-	snapshot, err := Bind(bindings)
-	if err != nil {
+	if _, err := Bind(bindings); err != nil {
 		t.Fatal(err)
 	}
-	got, err := json.MarshalIndent(snapshot.Declarations(), "", "  ")
+	var declarations []Declaration
+	for _, binding := range bindings {
+		declarations = append(declarations, binding.PublicDeclaration())
+	}
+	got, err := json.MarshalIndent(declarations, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}

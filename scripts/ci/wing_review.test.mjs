@@ -267,6 +267,10 @@ async function toolNotice({ files = [{filename: schemaPath}], labeled = false, c
 }
 
 test('tool schema changes get a label and one trusted reminder, even on rename', async () => {
+  assert.deepEqual(schema.on.pull_request_target, {
+    branches: ['develop', 'develop-v2'], types: ['opened', 'reopened', 'synchronize', 'edited'],
+  });
+  assert.deepEqual(schema.concurrency, {group: 'tool-schema-${{ github.event.pull_request.number }}'});
   assert.deepEqual(schema.permissions, {'pull-requests': 'write'});
   assert.deepEqual(schema.jobs.notify.steps.map(s => s.uses), ['actions/github-script@v8']);
   const [labels, body] = await toolNotice({files: [{filename: 'moved', previous_filename: schemaPath}]});
@@ -274,6 +278,7 @@ test('tool schema changes get a label and one trusted reminder, even on rename',
   assert.match(body, /内置工具声明/);
   const comments = [{user: {login: 'github-actions[bot]'}, body}];
   assert.deepEqual(await toolNotice({labeled: true, comments}), []);
+  assert.deepEqual(await toolNotice({comments}), [labels]);
   assert.deepEqual(await toolNotice({labeled: true, comments: [{user: {login: 'alice'}, body}]}), [body]);
   assert.deepEqual(await toolNotice({files: [{filename: 'unrelated'}]}), []);
   assert.deepEqual(await toolNotice({files: [], labeled: true}), ['tool-schema']);
