@@ -18,6 +18,19 @@ GATEWAY_PACKAGE = "github.com/lpdink/wing-agent/gateway/cmd/wing-gateway"
 PLUGIN = ["-p", "go_probe_execution"]
 
 
+def parallel_loadfile(args: list[str]) -> bool:
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--dist")
+    parser.add_argument("-n", "--numprocesses")
+    parser.add_argument("--loadscope-reorder", action="store_true")
+    options, _ = parser.parse_known_args(args)
+    return (
+        options.dist == "loadfile"
+        and options.numprocesses not in (None, "0")
+        and not options.loadscope_reorder
+    )
+
+
 def read_results(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
@@ -182,9 +195,35 @@ def probe_env(directory: Path) -> dict[str, str]:
 
 def selftest() -> int:
     from unittest import TestCase
-    from unittest.mock import patch
+    from unittest.mock import Mock, patch
+
+    from go_probe_execution import pytest_collection_modifyitems
 
     check = TestCase()
+    loadfile = ["--dist", "loadfile", "-n", "8"]
+    check.assertTrue(parallel_loadfile(loadfile))
+    check.assertTrue(parallel_loadfile(["--dist=loadfile", "-n2"]))
+    for args in (
+        [],
+        ["--dist", "loadscope", "-n2"],
+        [*loadfile, "-n0"],
+        [*loadfile, "--loadscope-reorder"],
+    ):
+        check.assertFalse(parallel_loadfile(args))
+
+    early = Mock(nodeid="scenarios/test_a.py::test_a")
+    trace = Mock(nodeid="scenarios/test_memory_trace.py::test_a")
+    dream = Mock(nodeid="scenarios/test_memory_dream.py::test_b[timeout]")
+    last = Mock(nodeid="scenarios/test_memory_dream.py::test_a")
+    late = Mock(nodeid="tests/test_memory_dream.py::test_a")
+    items = [early, trace, dream, last, late]
+    with patch.dict(os.environ, WING_PROBE_SLOW_FIRST="0"):
+        pytest_collection_modifyitems(items)
+        check.assertEqual(items, [early, trace, dream, last, late])
+    with patch.dict(os.environ, WING_PROBE_SLOW_FIRST="1"):
+        pytest_collection_modifyitems(items)
+        check.assertEqual(items, [trace, dream, last, early, late])
+
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "gateway"
         check.assertRaises(SystemExit, executable, "WING_BIN", path)
@@ -278,6 +317,10 @@ def main() -> int:
             env["WING_BIN"] = str(executable("WING_BIN", Path(env.get("WING_BIN", ""))))
         if report:
             check_environment(env, binary)
+        if parallel_loadfile(pytest_args):
+            # Share the same order with preflight and workers (xdist resets --dist there).
+            env["WING_PROBE_SLOW_FIRST"] = "1"
+            pytest_args.insert(0, "--no-loadscope-reorder")
         expected = collect_nodes(env, report, probe=probe) if report else set()
         if args.coverage_dir:
             env["WING_GO_PROBE_COVERAGE_DIR"] = str(args.coverage_dir.resolve())

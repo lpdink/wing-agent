@@ -11,6 +11,14 @@ from typing import Any
 
 import pytest
 
+# These files each take ~160s despite their low test counts, including a real 120s timeout.
+SLOW_FILES = {"scenarios/test_memory_dream.py", "scenarios/test_memory_trace.py"}
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    if os.environ.get("WING_PROBE_SLOW_FIRST") == "1":
+        items.sort(key=lambda item: item.nodeid.partition("::")[0] not in SLOW_FILES)
+
 
 def _gateway_launch(binary: Path, args: Any, kwargs: dict[str, Any]) -> bool:
     argv = args if isinstance(args, (list, tuple)) else [args]
