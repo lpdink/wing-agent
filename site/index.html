@@ -222,7 +222,8 @@ wing wait <em>"$a" "$b"</em></pre>
           <button class="button primary copy" type="button" hidden><svg><use href="#copy"/></svg><span>Copy install</span></button>
           <a class="button" href="https://github.com/lpdink/wing-agent"><svg><use href="#star"/></svg> Star on GitHub</a>
         </div>
-        <p>Run <code>~/.wing/bin/wing</code> for your first session. For a custom <code>WING_HOME</code>, keep it set and use the installer’s <code>export PATH</code> line, then run <code>wing</code>.</p>
+        <p id="first-run">In the same terminal, run the <code>export PATH</code> line the installer prints. Check <code>wing --version</code> for 0.12, then run <code>wing</code>.</p>
+        <p>The default path is <code>~/.wing/bin/wing</code>. If you set <code>WING_HOME</code>, keep it set.</p>
         <p>Choose a provider, confirm the endpoint, then enter your API key and model name. The first-run wizard saves a configuration with <a href="https://github.com/lpdink/wing-agent#fleet-gateways">Fleet</a> and YOLO off.</p>
       </div>
     </section>

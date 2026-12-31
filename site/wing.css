@@ -170,13 +170,16 @@ h1 span { color: var(--fire); }
   transform: translateX(-50%);
   bottom: 32px;
   width: max-content;
-  max-width: 90%;
+  max-width: min(90%, 60ch);
   color: var(--ink);
   background: var(--paper);
   padding: .8em 1.25em;
   border-radius: 6px;
   z-index: 4;
+  text-wrap: balance;
 }
+.message code, #first-run code { white-space: nowrap; }
+.message.above:not(:empty) { top: calc(var(--head) + 8px); bottom: auto; }
 .timeline {
   grid-row: 3;
   justify-content: space-between;
