@@ -57,6 +57,9 @@ jobs:
       - name: SDK and engineering tests
         run: make test-python
 
+      - name: Test installer offline
+        run: sh scripts/tests/test_install.sh
+
       - name: Wing review and CI workflow regression
         run: node --test scripts/ci/wing_review.test.mjs
 

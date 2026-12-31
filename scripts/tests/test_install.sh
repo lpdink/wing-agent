@@ -2,6 +2,12 @@
 # Offline installer tests. Needs the installer prerequisites and zip.
 set -eu
 unset CDPATH ZIP ZIPOPT version
+# Multicall coreutils dispatches by basename, so keep the original ln path.
+real_ln=$(command -v ln || :)
+case "$real_ln" in
+    /ln|/*/ln) ;;
+    *) printf 'Expected an absolute path ending in /ln, got %s\n' "${real_ln:-no ln on PATH}" >&2; exit 1 ;;
+esac
 installer=$(cd "$(dirname "$0")/../.." && pwd)/site/install.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/wing-test.XXXXXXXX")
 cleanup() {
@@ -15,10 +21,10 @@ mkdir tools fixtures home
 for tool in sh perl unzip sed mktemp mkdir rm chmod cp; do
     ln -s "$(command -v "$tool")" "tools/$tool"
 done
-real_ln=$(command -v ln)
 cat > tools/ln <<'STUB'
 #!/bin/sh
 set -eu
+: "${REAL_LN:?Installer fixture must pass the host ln path}"
 if [ "$CASE" = collision ] && [ "${1##*/}" = wing ]; then
     printf 'concurrent' > "$WING_HOME/bin/wing"
 fi
@@ -188,7 +194,7 @@ reject broken 'Cannot extract wing-gateway'
 clean
 reject mirrorbad 'No matching PyPI wheel'
 clean
-reject collision 'Cannot link wing'
+reject collision "Cannot link wing in $root/bin"
 [ "$(cat "$root/bin/wing")" = concurrent ]
 rm "$root/bin/wing"
 clean
