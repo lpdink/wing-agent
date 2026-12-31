@@ -396,8 +396,7 @@ fn settings_owns_the_app_reserved_keys_and_ctrl_o() {
     }
     // Ctrl+C 永远归应用（双击退出）。
     assert_eq!(app.route_key(&ctrl(KeyCode::Char('c'))), KeyRoute::Quit);
-    // Ctrl+V（粘贴手势，同样是应用保留键）也不例外：面板开着时它不出声 ——
-    // 文本粘贴本就不进面板（`handle_paste` 的第一道挡板），与 bracketed paste 同款。
+    // Ctrl+V 也归面板，只有输入态才读剪贴板。
     assert_eq!(app.route_key(&ctrl(KeyCode::Char('v'))), KeyRoute::Settings);
 }
 
@@ -1676,4 +1675,115 @@ fn a_picture_under_the_card_is_skipped_whole() {
     );
     let buf = super::images::frame(&mut app, &mut terminal);
     assert!(!has_placeholder(&buf), "被卡片盖住的那张整张不画");
+}
+
+#[test]
+fn settings_paste_targets_the_same_editor_even_across_background_refresh() {
+    use crate::app::intent::{FetchPayload, FetchResult};
+    let mut app = app_with_settings_panel();
+    press(&mut app, KeyCode::Char('/'));
+    app.handle_paste("api_key\r\n");
+    assert_eq!(panel(&app).search_query(), Some("api_key"));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    let id = panel(&app).paste_target().unwrap();
+    app.handle_fetch_result(FetchResult {
+        session_id: "test-session".into(),
+        payload: FetchPayload::ClipboardPaste(Ok(
+            crate::util::clipboard_paste::PasteOutcome::Text("old draft".into()),
+        )),
+    });
+    assert_eq!(panel(&app).edit_state().unwrap().buffer_len(), 0);
+    let deliver = |app: &mut App| {
+        app.handle_fetch_result(FetchResult {
+            session_id: String::new(),
+            payload: FetchPayload::SettingsPaste(id, Ok("mock-key\n".into())),
+        })
+    };
+    app.handle_settings_fetch(gateway_schema(), gateway_state(sample_values(), "fp-2"));
+    assert!(panel(&app).is_stale());
+    deliver(&mut app);
+    let edit = panel(&app).edit_state().unwrap();
+    assert_eq!(edit.visible_buffer(), "••••••••");
+    assert_eq!(panel(&app).dirty_count(), 0);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    deliver(&mut app);
+    assert_eq!(panel(&app).edit_state().unwrap().buffer_len(), 0);
+    app.handle_paste("test-密钥\r\n");
+    assert_eq!(
+        panel(&app).edit_state().unwrap().visible_buffer(),
+        "•••••••"
+    );
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('s'));
+    assert!(app.drain_intents().into_iter().any(|intent| matches!(intent,
+        AppIntent::SaveSettings { gateway, .. } if gateway["providers"][0]["api_key"] == "test-密钥")));
+    app.close_settings_panel(true);
+    deliver(&mut app);
+    assert!(app.input.is_empty());
+}
+
+#[test]
+fn agent_tools_load_on_open_and_only_the_live_picker_can_receive_results() {
+    use crate::app::intent::{FetchPayload, FetchResult};
+    use crate::shared::panels::settings::test_support as fx;
+    let mut schema = gateway_schema();
+    let agent = object("[]", vec![list("tools", element(str_field("tool")))]);
+    schema
+        .root
+        .children
+        .push(with_paths(list("agents", agent), ""));
+    let mut values = sample_values();
+    values["agents"] =
+        json!([{"tools": ["Bash", "offline.Custom", "Read", "Read"]}, {"tools": ["Bash"]}]);
+    let mut app = test_app();
+    app.inject_settings_panel(&schema, gateway_state(values.clone(), "fp"), None);
+    goto(&mut app, "agents[].tools");
+    assert!(panel(&app).footer_hint().contains("多选"));
+    let open = |app: &mut App| {
+        press(app, KeyCode::Enter);
+        let intents = app.drain_intents();
+        let [AppIntent::FetchSettingsTools(id)] = intents.as_slice() else {
+            panic!("expected a single fetch")
+        };
+        *id
+    };
+    let deliver = |app: &mut App, id| {
+        app.handle_fetch_result(FetchResult {
+            session_id: String::new(),
+            payload: FetchPayload::SettingsTools(id, Some(fx::tool_catalog())),
+        })
+    };
+    let first = open(&mut app);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(panel(&app).dirty_count(), 0);
+    let second = open(&mut app);
+    deliver(&mut app, first);
+    assert!(panel(&app).tool_picker().unwrap().status.is_some());
+    app.handle_settings_fetch(schema, gateway_state(values, "fp"));
+    app.handle_paste("LOOKUPdocs");
+    deliver(&mut app, second);
+    let picker = panel(&app).tool_picker().unwrap();
+    assert_eq!(picker.len(), 1);
+    assert_eq!(picker.choice(0).reference, "lab.Lookup");
+    press(&mut app, KeyCode::Char(' '));
+    press_event(&mut app, ctrl(KeyCode::Char('u')));
+    type_text(&mut app, "bas");
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(panel(&app).dirty_count(), 0);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(panel(&app).dirty_count(), 1);
+    press(&mut app, KeyCode::Char('s'));
+    let intents = app.drain_intents();
+    let [AppIntent::SaveSettings { gateway, .. }] = intents.as_slice() else {
+        panic!("expected one save")
+    };
+    assert_eq!(
+        gateway["agents"],
+        json!([{"tools":["offline.Custom", "Read", "Read", "lab.Lookup"]}, {"tools":["Bash"]}])
+    );
+    assert_eq!(gateway["tools"], json!(["Bash"]));
+    assert!(app.input.is_empty());
 }

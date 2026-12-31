@@ -87,7 +87,9 @@ pub(crate) fn pack_segments(text: &str, width: usize, max_rows: usize) -> Vec<St
 
     let mut rows: Vec<String> = Vec::new();
     let mut front = 0usize;
+    let mut last_start = 0;
     while front < segments.len() && rows.len() < max_rows {
+        last_start = front;
         let mut row = String::new();
         while front < segments.len() && try_append(&mut row, segments[front], width) {
             front += 1;
@@ -104,7 +106,7 @@ pub(crate) fn pack_segments(text: &str, width: usize, max_rows: usize) -> Vec<St
     if front < segments.len() && rows.len() >= 2 {
         let mut tail = String::new();
         let mut back = segments.len();
-        while back > front {
+        while back > last_start {
             let candidate = if tail.is_empty() {
                 segments[back - 1].to_string()
             } else {

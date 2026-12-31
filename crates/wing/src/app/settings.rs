@@ -155,7 +155,8 @@ impl App {
                 None
             }
         };
-        self.settings_panel = Some(SettingsPanel::new(schema, state, interface, View::Tree));
+        self.settings_panel =
+            Some(SettingsPanel::new(schema, state, interface, View::Tree).with_tool_picker());
         self.settings_pending = false;
         self.session_sidebar.cancel_press();
         self.session_sidebar.cancel_resize();
@@ -199,12 +200,9 @@ impl App {
     ) {
         self.config_snapshot = Some(self.config.clone());
         self.interface_catalog = interface.as_ref().map(|source| source.catalog.clone());
-        self.settings_panel = Some(SettingsPanel::new(
-            schema,
-            state.clone(),
-            interface,
-            View::Tree,
-        ));
+        self.settings_panel = Some(
+            SettingsPanel::new(schema, state.clone(), interface, View::Tree).with_tool_picker(),
+        );
         self.settings_cache = Some((schema.clone(), state));
         self.cancel_selection();
         self.needs_full_redraw = true;
@@ -225,8 +223,14 @@ impl App {
         let open_pending = std::mem::take(&mut self.settings_pending);
         self.settings_cache = Some((schema.clone(), state.clone()));
         if let Some(panel) = self.settings_panel.as_mut() {
-            if reload || panel.dirty_count() == 0 {
+            if reload
+                || (panel.dirty_count() == 0
+                    && panel.paste_target().is_none()
+                    && panel.prompt().is_none())
+            {
                 panel.apply_snapshot(&schema, state);
+            } else if panel.fingerprint() != state.fingerprint {
+                panel.on_settings_changed(&state.fingerprint);
             }
         } else if open_pending {
             self.present_settings_panel(&schema, state);
@@ -270,6 +274,41 @@ impl App {
     // -----------------------------------------------------------------------
     // 动作分派（状态机 → App）
     // -----------------------------------------------------------------------
+
+    pub(super) fn dispatch_settings_key(&mut self, key: crossterm::event::KeyEvent, paste: bool) {
+        if paste {
+            if let Some(id) = self
+                .settings_panel
+                .as_ref()
+                .and_then(|panel| panel.paste_target())
+                && crate::app::runner::claim_clipboard_read()
+            {
+                self.push_intent(AppIntent::ReadSettingsClipboard(id));
+            }
+            return;
+        }
+        if let Some(panel) = self.settings_panel.as_mut() {
+            let opening = panel.tool_picker().is_none();
+            let action = panel.handle_key(key);
+            if opening && let Some(id) = panel.tool_picker().map(|picker| picker.id) {
+                self.push_intent(AppIntent::FetchSettingsTools(id));
+            }
+            self.handle_settings_action(action);
+        }
+    }
+
+    pub(super) fn handle_settings_paste(&mut self, id: uuid::Uuid, result: Result<String, String>) {
+        if let Some(panel) = self
+            .settings_panel
+            .as_mut()
+            .filter(|panel| panel.paste_target() == Some(id))
+        {
+            match result {
+                Ok(text) => panel.insert_paste(&text),
+                Err(message) => self.show_toast(Toast::warning(message, Duration::from_secs(4))),
+            }
+        }
+    }
 
     /// 把状态机的一个 [`SettingsAction`] 落成 App 的动作。
     pub(super) fn handle_settings_action(&mut self, action: SettingsAction) {

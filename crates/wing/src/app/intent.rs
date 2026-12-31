@@ -11,6 +11,7 @@
 use wing_api_client::models::{
     AgentsResponse, BranchesResponse, CommandsResponse, ModelsResponse, SessionInfoResponse,
     SessionListSnapshot, SettingsGetResponse, SettingsSchemaResponse, SettingsSetResponse,
+    ToolsListResponse,
 };
 
 use crate::util::image_compress::CompressOptions;
@@ -87,6 +88,10 @@ pub enum FetchPayload {
         schema: Box<SettingsSchemaResponse>,
         state: Box<SettingsGetResponse>,
     },
+    /// 工具目录绑定到本次打开的多选。失败时仍允许编辑已有引用。
+    SettingsTools(uuid::Uuid, Option<ToolsListResponse>),
+    /// 只向发起读取的设置输入框交付文本。
+    SettingsPaste(uuid::Uuid, Result<String, String>),
     /// 一次保存的 Gateway 半边回执（`POST /api/settings/set`）。
     SettingsSaved(Box<SettingsSetResponse>),
     /// Gateway 半边失败：`conflict` 区分 409（指纹冲突）与传输 / 协议错误。
@@ -174,7 +179,7 @@ pub enum AppIntent {
     /// Write text to clipboard via OSC52 escape sequence.
     CopyToClipboard(String),
 
-    /// 读系统剪贴板（L1；`Ctrl+V` / 终端回传的 `super+v` 的唯一动作）。
+    /// 读系统剪贴板（L1，设置面板外的 `Ctrl+V` / `super+v`）。
     ///
     /// runner 把读取放进后台任务（子进程 + 每条命令的超时在 `util::clipboard_paste`），
     /// 结果经 [`FetchPayload::ClipboardPaste`] 回到 App —— 事件循环一步不等
@@ -298,6 +303,12 @@ pub enum AppIntent {
     /// `GET /api/settings/schema` + `GET /api/settings/get`（并发），产出
     /// [`FetchPayload::Settings`]。打开面板的 cache-first 刷新与首次拉取共用它。
     FetchSettings,
+
+    /// 打开 Agent 工具多选时刷新当前网关的 `GET /api/tools`。
+    FetchSettingsTools(uuid::Uuid),
+
+    /// 复用本地剪贴板读取，回执按设置输入框实例认领。
+    ReadSettingsClipboard(uuid::Uuid),
 
     /// `R`：丢弃本地改动并重拉 `get`（结果的落地口径见 `App::settings_reload_pending`）。
     ReloadSettings,

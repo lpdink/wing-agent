@@ -695,7 +695,27 @@ impl App {
         // 本地剪贴板读取（L1）的回执同样是 composer 的：换过会话草稿还在，粘贴照落
         // （文本进草稿、图片进流水线）。
         if let FetchPayload::ClipboardPaste(result) = payload {
+            // 面板打开前发起的文本读取不能落入刚获得焦点的设置字段。
+            if self.settings_panel.is_some()
+                && matches!(
+                    result,
+                    Ok(crate::util::clipboard_paste::PasteOutcome::Text(_))
+                )
+            {
+                return;
+            }
             self.on_clipboard_paste(result);
+            return;
+        }
+        // 设置回执按输入实例认领，切换会话不影响绑定。
+        if let FetchPayload::SettingsPaste(id, result) = payload {
+            self.handle_settings_paste(id, result);
+            return;
+        }
+        if let FetchPayload::SettingsTools(id, tools) = payload {
+            if let Some(panel) = self.settings_panel.as_mut() {
+                panel.receive_tools(id, tools);
+            }
             return;
         }
 
@@ -911,6 +931,8 @@ impl App {
             FetchPayload::Draft(_)
             | FetchPayload::ClipboardImage { .. }
             | FetchPayload::ClipboardPaste(_)
+            | FetchPayload::SettingsPaste(..)
+            | FetchPayload::SettingsTools(..)
             | FetchPayload::SendFinished { .. }
             | FetchPayload::CompactDone { .. }
             | FetchPayload::CompactFailed { .. }
