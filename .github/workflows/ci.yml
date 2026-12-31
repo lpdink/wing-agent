@@ -141,32 +141,43 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  go-check:
-    name: Go Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+  go-static:
+    name: Go Static${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
     if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
-    outputs:
-      unit_result: ${{ steps.go_unit.outcome }}
-      gate_result: ${{ steps.go_patch.outcome }}
-      merge_base: ${{ steps.go_revisions.outputs.merge_base }}
-      patch_artifact_id: ${{ steps.upload_go_patch.outputs.artifact-id }}
-      totals_artifact_id: ${{ steps.upload_go_totals.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
+      - &go-checkout
+        uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@v6
+      - &go-toolchain
+        uses: actions/setup-go@v6
+        id: go
         with:
           go-version-file: gateway/go.mod
-          cache-dependency-path: gateway/go.sum
+          cache: false
 
-      - name: Prepare Go test dependencies
+      # setup-go 按依赖文件生成不可变键。分开保存 race、跨编译和覆盖率构建，避免与 Probe 抢写。
+      - &go-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('gateway/go.mod', 'gateway/go.sum') }}
+
+      - &go-dependencies
+        name: Prepare Go test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep build-essential
+          if ! command -v rg || ! command -v gcc || ! command -v make; then
+            if ! sudo apt-get install -y ripgrep build-essential; then
+              sudo apt-get update
+              sudo apt-get install -y ripgrep build-essential
+            fi
+          fi
           go -C gateway mod download
           git diff --exit-code -- gateway/go.mod gateway/go.sum
 
@@ -175,19 +186,6 @@ jobs:
 
       - name: Cross-compile Go gateway for macOS arm64
         run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go -C gateway build -mod=readonly ./...
-
-      - name: Go patch coverage selftest
-        run: python3 scripts/ci/patch_coverage.py --selftest-go
-
-      - name: Go unit coverage report selftest
-        run: python3 scripts/ci/patch_coverage_go_report_test.py
-
-      - name: Go unit tests with coverage
-        id: go_unit
-        run: make test-go-cov GO_TEST_ARGS=-count=1
-
-      - name: Go race detector
-        run: make test-go-race GO_TEST_ARGS=-count=1
 
       - name: Smoke test Go benchmarks on production changes
         id: go_bench
@@ -225,6 +223,45 @@ jobs:
             target/go/bench-go-meta.txt
           if-no-files-found: error
           retention-days: 30
+
+  go-race:
+    name: Go Race${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
+    runs-on: ubuntu-latest
+    steps:
+      - *go-checkout
+      - *go-toolchain
+      - *go-cache
+      - *go-dependencies
+
+      - name: Go race detector
+        run: make test-go-race GO_TEST_ARGS=-count=1
+
+  go-coverage:
+    name: Go Coverage${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
+    runs-on: ubuntu-latest
+    outputs:
+      unit_result: ${{ steps.go_unit.outcome }}
+      gate_result: ${{ steps.go_patch.outcome }}
+      merge_base: ${{ steps.go_revisions.outputs.merge_base }}
+      patch_artifact_id: ${{ steps.upload_go_patch.outputs.artifact-id }}
+      totals_artifact_id: ${{ steps.upload_go_totals.outputs.artifact-id }}
+    steps:
+      - *go-checkout
+      - *go-toolchain
+      - *go-cache
+      - *go-dependencies
+
+      - name: Go patch coverage selftest
+        run: python3 scripts/ci/patch_coverage.py --selftest-go
+
+      - name: Go unit coverage report selftest
+        run: python3 scripts/ci/patch_coverage_go_report_test.py
+
+      - name: Go unit tests with coverage
+        id: go_unit
+        run: make test-go-cov GO_TEST_ARGS=-count=1
 
       - name: Patch coverage gate (Go)
         id: go_patch
@@ -295,6 +332,29 @@ jobs:
           path: coverage-go-unit.json
           if-no-files-found: warn
           retention-days: 14
+
+  # 保留 required check 和 coverage-report 的接口。即使上游失败也要转发已生成的报告。
+  go-check:
+    name: Go Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    needs: [go-static, go-race, go-coverage]
+    if: always() && (github.event.action != 'edited' || github.event.changes.base.ref.from)
+    runs-on: ubuntu-latest
+    outputs:
+      unit_result: ${{ needs.go-coverage.outputs.unit_result }}
+      gate_result: ${{ needs.go-coverage.outputs.gate_result }}
+      merge_base: ${{ needs.go-coverage.outputs.merge_base }}
+      patch_artifact_id: ${{ needs.go-coverage.outputs.patch_artifact_id }}
+      totals_artifact_id: ${{ needs.go-coverage.outputs.totals_artifact_id }}
+    steps:
+      - name: Require every Go job to succeed
+        env:
+          STATIC: ${{ needs.go-static.result }}
+          RACE: ${{ needs.go-race.result }}
+          COVERAGE: ${{ needs.go-coverage.result }}
+        run: |
+          echo "Go Static=$STATIC Go Race=$RACE Go Coverage=$COVERAGE"
+          echo "See Go Coverage for patch, merge-base and unit totals logs."
+          [[ "$STATIC" == success && "$RACE" == success && "$COVERAGE" == success ]]
 
   probe-check:
     name: Probe Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
