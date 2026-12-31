@@ -277,7 +277,8 @@ where
 
         let key = match next_setup_input(terminal, events, &mut ctrl_c_at).await? {
             SetupInput::Key(key) => key,
-            SetupInput::Paste(_text) => {
+            SetupInput::Paste(text) => {
+                panel.insert_paste(&text);
                 note = baseline_note(panel.problems());
                 continue;
             }
@@ -1523,6 +1524,27 @@ mod tests {
         let mut config = AppConfig::default();
         let (outcome, _) = run(&backend, &mut config, vec![key(KeyCode::Char('q'))]).await;
         assert!(matches!(outcome, SetupOutcome::Quit));
+    }
+
+    #[tokio::test]
+    async fn repair_paste_inserts_text_without_triggering_shortcuts() {
+        let mut backend = FakeBackend::repair();
+        backend.interface = Some(interface_source("dark"));
+        let mut events = vec![key(KeyCode::Char('/'))];
+        events.extend(text("accent"));
+        events.extend([
+            key(KeyCode::Enter),
+            key(KeyCode::Enter),
+            TermEvent::Paste("q?s/中文".into()),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('s')),
+        ]);
+        let _ = run(&backend, &mut AppConfig::default(), events).await;
+        assert_eq!(
+            backend.written_interface()[0]["colors"]["accent"],
+            "q?s/中文"
+        );
+        assert!(backend.sets().is_empty());
     }
 
     /// 编辑中的 `q` 必须是**输入字符**，不是退出。
