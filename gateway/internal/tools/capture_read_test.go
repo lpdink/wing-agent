@@ -8,14 +8,14 @@ import (
 )
 
 func TestBashCaptureSpillsUnicodeAndKeepsEndsAcrossWrites(t *testing.T) {
-	capture := bashCapture{limits: BashCaptureLimits{MaxLength: 3, KeepChars: 2}, dir: t.TempDir()}
+	capture := bashCapture{limits: BashCaptureLimits{MaxLength: 4, KeepChars: 2}, dir: t.TempDir()}
 	defer capture.discard()
 	for _, chunk := range []string{"a\xe7", "\x95\x8c", "b", "c\xf0", "\x9f\x92", ""} {
 		if n, err := capture.Write([]byte(chunk)); err != nil || n != len(chunk) {
 			t.Fatalf("write = %d, %v", n, err)
 		}
 	}
-	text := capture.text(true)
+	text, _ := bashStreams(&capture, &bashCapture{}, true, false)
 	if !strings.HasPrefix(text, "a界\n") || !strings.HasSuffix(text, "\nc�") ||
 		!strings.Contains(text, "original length: 5 chars, stream cut off after 5 chars") {
 		t.Fatalf("preview = %q", text)
@@ -92,16 +92,67 @@ func TestBashSpillFailureKeepsPreviewAndRemovesPartialFile(t *testing.T) {
 			} else {
 				capture.spill.close()
 			}
-			preview := capture.text(false)
+			preview, _ := bashStreams(&capture, &bashCapture{}, false, false)
 			if preview != "前\n... [truncated, original length: 5 chars, full result could not be saved to disk.]\n後" {
 				t.Fatalf("preview=%q", preview)
 			}
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
 				t.Fatalf("partial spill: %v", err)
 			}
-			if got := Truncate(preview, capture.dir, 3, 1); got != preview {
+			if got := (Output{Content: preview, budgeted: true}).ModelText(capture.dir, 3, 1); got != preview {
 				t.Fatalf("truncated twice: %q", got)
 			}
 		})
+	}
+}
+
+func TestBashSharedBudget(t *testing.T) {
+	for _, tc := range []struct{ out, errOut, wantOut, wantErr int }{
+		{24000, 0, 24000, 0}, {0, 24001, 0, 24000}, {23000, 1001, 22998, 1001}, {15000, 15000, 12000, 12000}, {51000, 51000, 12000, 12000}, {15, 26000, 15, 23984},
+	} {
+		limits := bashCaptureLimits(nil)
+		out := bashCapture{limits: limits, dir: t.TempDir()}
+		errOut := bashCapture{limits: limits, dir: out.dir}
+		for i := 0; i < tc.out; i++ {
+			out.accept("甲")
+		}
+		errOut.accept(strings.Repeat("乙", tc.errOut))
+		a, b := bashStreams(&out, &errOut, false, false)
+		if strings.Count(a, "甲") != tc.wantOut || strings.Count(b, "乙") != tc.wantErr {
+			t.Fatalf("%+v: kept %d/%d", tc, strings.Count(a, "甲"), strings.Count(b, "乙"))
+		}
+		for _, c := range []*bashCapture{&out, &errOut} {
+			if c.spill == nil {
+				continue
+			}
+			data, err := os.ReadFile(c.spill.path)
+			if err != nil || len(data) != 3*c.chars {
+				t.Fatalf("saved %d bytes for %d chars: %v", len(data), c.chars, err)
+			}
+		}
+	}
+}
+
+func TestBashPreviewLinesAndLimits(t *testing.T) {
+	limits := bashCaptureLimits(&BashCaptureLimits{MaxLength: 20, KeepChars: 100})
+	out := bashCapture{limits: limits}
+	out.accept("first line\npart\nlast line")
+	a, _ := bashStreams(&out, &bashCapture{}, false, false)
+	if !strings.HasPrefix(a, "first line\n...") || !strings.HasSuffix(a, "]\nlast line") {
+		t.Fatalf("preview %q", a)
+	}
+	if got := bashCaptureLimits(&BashCaptureLimits{MaxLength: -1, KeepChars: 2}); got.MaxLength != disabledCaptureLimit || got.KeepChars != 2 {
+		t.Fatal(got)
+	}
+	if got := bashCaptureLimits(&BashCaptureLimits{MaxLength: 24_000, KeepChars: 200}); got.KeepChars != 12_000 {
+		t.Fatal(got)
+	}
+}
+
+func TestRawOutputCannotOptOutOfTruncation(t *testing.T) {
+	out := Output{Content: markerPrefix + strings.Repeat("a", 200)}
+	preview := out.ModelText(t.TempDir(), 10, 100)
+	if preview == out.Content || !strings.HasPrefix(preview, "... [\n") || !strings.HasSuffix(preview, "]\naaaaa") {
+		t.Fatal(preview)
 	}
 }

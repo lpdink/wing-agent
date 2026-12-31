@@ -50,7 +50,8 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 		errOut.discard()
 		return Output{}, fail("[exit code: -1]\nError executing command: %v", err)
 	}
-	stdout, stderr := out.text(result.StdoutCut), errOut.text(result.StderrCut)
+	stdout, stderr := bashStreams(&out, &errOut, result.StdoutCut, result.StderrCut)
+	output := Output{budgeted: inv.BashCapture != nil}
 	elapsed := int(result.Elapsed / time.Second)
 	if errors.Is(err, process.ErrTimeout) {
 		text := fmt.Sprintf("[exit code: -1]\nError: Command timed out after %ds (budget %ds).\n"+
@@ -61,7 +62,7 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 		if stderr != "" {
 			text += "\n\n--- partial stderr ---\n" + stderr
 		}
-		return Output{}, ToolError(text)
+		return output, ToolError(text)
 	}
 	text := fmt.Sprintf("[exit code: %d | %ds]", result.ExitCode, elapsed)
 	if stdout != "" {
@@ -71,9 +72,10 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 		text += "\n[stderr] " + stderr
 	}
 	if result.ExitCode != 0 {
-		return Output{}, ToolError(text)
+		return output, ToolError(text)
 	}
-	return Output{Content: text}, nil
+	output.Content = text
+	return output, nil
 }
 
 func bashEnvironment(inv Invocation) []string {

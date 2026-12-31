@@ -169,7 +169,7 @@ func (a askAdapter) Ask(ctx context.Context, callID string, questions []tools.Qu
 func toolMessage(call conversation.ToolCall, out tools.Result, truncate *Truncation) conversation.Message {
 	text := out.Content
 	if truncate != nil {
-		text = tools.Truncate(text, truncate.TempDir, truncate.MaxLength, truncate.KeepChars)
+		text = out.ModelText(truncate.TempDir, truncate.MaxLength, truncate.KeepChars)
 	}
 	return conversation.Message{Role: conversation.RoleTool, ToolCallID: call.ID, Content: &text, Media: out.Media, ToolSuccess: &out.Success}
 }

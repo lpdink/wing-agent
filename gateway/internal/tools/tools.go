@@ -95,8 +95,9 @@ type Diff struct {
 }
 
 type Output struct {
-	Content string
-	Media   []conversation.MediaRef
+	Content  string
+	Media    []conversation.MediaRef
+	budgeted bool
 }
 
 type ToolError string

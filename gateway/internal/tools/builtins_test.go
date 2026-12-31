@@ -201,7 +201,7 @@ func TestBuiltinSearch(t *testing.T) {
 func TestTruncatePersistsFullUnicodeText(t *testing.T) {
 	root := t.TempDir()
 	const original = "甲乙丙丁hello甲"
-	text := Truncate(original, root, 4, 1)
+	text := (Output{Content: original}).ModelText(root, 4, 1)
 	entries, err := os.ReadDir(root)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("full output entry: %v %v", entries, err)
