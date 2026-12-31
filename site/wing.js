@@ -23,10 +23,14 @@ for (const demo of document.querySelectorAll('[data-demo]')) {
 
 const message = document.querySelector('.message');
 let messageTimer;
-function announce(text) {
+function announce(button, content, duration = 4200) {
   clearTimeout(messageTimer);
-  message.textContent = text;
-  messageTimer = setTimeout(() => { message.textContent = ''; }, 4200);
+  message.classList.remove('above');
+  message.replaceChildren(content);
+  if (button.getBoundingClientRect().bottom >= message.getBoundingClientRect().top) {
+    message.classList.add('above');
+  }
+  messageTimer = setTimeout(() => { message.textContent = ''; }, duration);
 }
 
 for (const button of document.querySelectorAll('.copy')) {
@@ -42,7 +46,10 @@ for (const button of document.querySelectorAll('.copy')) {
       await navigator.clipboard.writeText(code.textContent);
       label.textContent = 'Copied';
       icon.setAttribute('href', '#tick');
-      announce('Copied. After installation, run ~/.wing/bin/wing (default path).');
+      const hint = document.querySelector('#first-run').cloneNode(true);
+      hint.removeAttribute('id');
+      hint.prepend('Copied. ');
+      announce(button, hint, 8000);
       reset = setTimeout(() => {
         label.textContent = 'Copy install';
         icon.setAttribute('href', '#copy');
@@ -53,7 +60,7 @@ for (const button of document.querySelectorAll('.copy')) {
       const selection = window.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
-      announce('Command selected. Use your device’s Copy action.');
+      announce(button, 'Command selected. Use your device’s Copy action.');
     }
   });
   button.hidden = false;
