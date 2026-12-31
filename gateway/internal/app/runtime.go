@@ -164,7 +164,7 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 		Media:       execution.Media,
 		OnToolError: func(kind string) { d.Metrics.registry.RecordError("tool", kind) },
 		Images:      toolImageCodec, TempDir: filepath.Join(d.CorePath, "tmp"),
-		Model: model.Name, Vision: model.Spec.Capabilities.Vision, ImageMaxBytes: int64(values.Images.MaxBytes),
+		Model: model.Name, ModelID: model.ID, Vision: model.Spec.Capabilities.Vision, ImageMaxBytes: int64(values.Images.MaxBytes),
 		ImageMaxEdge: int64(values.Images.MaxEdge),
 	}
 	for _, item := range values.Providers {

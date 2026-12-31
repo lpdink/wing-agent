@@ -375,6 +375,11 @@ Install ripgrep (`rg`) on the gateway host for `Glob` and `Grep`.
 | `Grep` | Search file contents with regex |
 | `AskUserQuestion` | Ask the user a question |
 
+`Bash` runs each command in a fresh `/bin/sh -c`. `WING_SESSION_ID` identifies the session.
+When available, `WING_MODEL_ID` is the configured model ID, `WING_MODEL_NAME` is the upstream
+model name, and `WING_WORKSPACE` is the starting directory for that batch. Use `wing run --help`
+to explore multi-agent orchestration.
+
 `Read` detects PNG, JPEG, GIF and WebP by their headers, even without a file
 extension. Relative paths start in the session workspace. For example, these
 calls read the last 20 lines of a log and attach a screenshot.

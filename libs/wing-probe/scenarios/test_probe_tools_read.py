@@ -15,9 +15,7 @@
 - **大文件不冻结网关**：``Read`` 的扫描跑在扫描线程池里（不在事件循环线程上），
   另一会话的流式帧在 Read 窗口内照常到达（见文件末尾的 stall 场景：断言口径是
   帧计数，不是毫秒比值）；
-- **两条模型可见的上限**：> 64 MiB 的文件被字节闸门拒绝（逐字文案 + 可照抄的
-  ``sed -n`` / ``Grep`` 指引），> 1 MiB 的单行在行内标注截断（行数与 ``total`` 仍
-  是真实值）。
+- 超过 64 MiB 的文本拒绝读取，超过 1,048,576 字符的单行会标注截断，行数不变。
 
 断言面：事件时间线（`tool_call_result` 的模型可见回执 + success 标记）、workspace 文件。
 """
@@ -27,7 +25,6 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import shlex
 from datetime import datetime
 from pathlib import Path
 
@@ -489,11 +486,7 @@ def _write_over_gate_log(workspace: Path) -> Path:
 async def test_read_gate_and_line_cap_are_model_visible(probe: Probe) -> None:
     """闸门与单行上限的**模型可见**文案在真网关上逐字对得上。
 
-    WHEN workspace 里有一个 65 MiB 的文本日志（> 64 MiB 闸门）和一个 2 MiB 单行的
-    文件（> 1 MiB 单行上限）
-    THEN 前者以闸门文案失败（实际大小 / 上限 / ``sed -n`` 与 ``Grep`` 指引，路径
-    按 shell 引用），后者只回一行、行尾带 ``… [line truncated: +N chars over
-    MAX_LINE_BYTES]``，且 ``lines 1-2/2`` 的 ``total`` 仍是真实行数。
+    超大文件只报告实际大小和上限，长行截断保留文件行数。
     """
     probe.register(
         READ_MODEL,
@@ -516,12 +509,8 @@ async def test_read_gate_and_line_cap_are_model_visible(probe: Probe) -> None:
     await session.chat("read the big ones")
 
     over_gate = probe.workspace / "over-gate.log"
-    quoted = shlex.quote(str(over_gate))
     assert _error(session, "read_over_gate") == (
-        f"read_file: {over_gate}: 65.0 MB exceeds the 64.0 MB read gate "
-        f"(MAX_READ_BYTES).\n"
-        f"Read a slice instead, e.g.: sed -n '1,20p' {quoted}\n"
-        f"or grep it: Grep with pattern=... path={quoted}"
+        f"read_file: {over_gate}: 65.0 MB exceeds the 64.0 MB read limit."
     )
 
     long_line = _text(session, "read_long_line")

@@ -122,6 +122,8 @@ wing ps --tag last-seat
 
 ## 让智能体也来派活
 
+Bash 工具每次通过 `/bin/sh -c` 新开 Shell。`WING_SESSION_ID` 标识会话。信息可用时，`WING_MODEL_ID` 是发起调用的模型配置 ID，`WING_MODEL_NAME` 是上游调用名，`WING_WORKSPACE` 是本批次的起始工作目录。用 `wing run --help` 查看编排命令。
+
 普通 Shell 里启动的两个会话各有自己的上下文。给智能体 Bash 工具，它也能调用 `wing run`。用 `wing ps --tree` 查看谁派了谁。子会话默认申请在提问或收尾时通知上级，登记结果见回执的 `notify`。
 
 如果启动网关时还没设置 `PATH`，在另一个终端补设不会影响运行中的网关。智能体可在 Bash 里用 `~/.wing/bin/wing run`，自定义安装请使用对应的完整路径。

@@ -81,12 +81,15 @@ func bashEnvironment(inv Invocation) []string {
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
-		case "WING_SESSION_ID", "WING_MODEL_NAME", "WING_WORKSPACE":
+		case "WING_SESSION_ID", "WING_MODEL_ID", "WING_MODEL_NAME", "WING_WORKSPACE":
 		default:
 			env = append(env, entry)
 		}
 	}
 	env = append(env, "WING_SESSION_ID="+inv.SessionID)
+	if inv.ModelID != "" {
+		env = append(env, "WING_MODEL_ID="+inv.ModelID)
+	}
 	if inv.Model != "" {
 		env = append(env, "WING_MODEL_NAME="+inv.Model)
 	}

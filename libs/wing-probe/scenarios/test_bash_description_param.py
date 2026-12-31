@@ -67,7 +67,10 @@ async def test_bash_schema_exposes_description_param(probe: Probe) -> None:
     result = await session.chat("write the file")
     assert result.data["subtype"] == "success", result.data
 
-    parameters = _bash_function_schema(probe, DESCRIBED_MODEL)["parameters"]
+    schema = _bash_function_schema(probe, DESCRIBED_MODEL)
+    for term in ("/bin/sh", "WING_MODEL_ID", "WING_MODEL_NAME", "wing run --help"):
+        assert term in schema["description"]
+    parameters = schema["parameters"]
     properties = parameters["properties"]
     assert properties["description"]["type"] == "string", properties
     assert "purpose" not in properties, properties

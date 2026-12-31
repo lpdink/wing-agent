@@ -14,34 +14,10 @@ func InstallBuiltins(registry *Registry) error {
 		spec    Spec
 		handler Handler
 	}{
-		{Spec{Name: "AskUserQuestion", Description: "Ask the user one or more multiple-choice questions and wait for answers.\n" +
-			"\n" +
-			"Use this tool when you need user input during execution:\n" +
-			"- Uncertain technical decisions\n" +
-			"- Conflicts with previous instructions\n" +
-			"- Need for requirement clarification\n" +
-			"- Presenting options for the user to choose\n" +
-			"\n" +
-			"Each question has a short `header` (rendered as the question tab), the\n" +
-			"full `question` text, and up to 4 `options` (each with a `label` and an\n" +
-			"optional `description`). Set `multiSelect=true` to let the user pick\n" +
-			"several options. Do NOT add options like \"Type Something\", \"Submit\" or\n" +
-			"\"Cancel\" — the UI always offers a free-form row and a final\n" +
-			"submit/cancel step by itself.\n" +
-			"\n" +
-			"The user's answers come back as text, one line per question in the order\n" +
-			"asked; the panel's `header: ` prefix is stripped. Multi-select answers\n" +
-			"list the chosen labels separated by commas. Questions the user left\n" +
-			"unanswered come back as `(user did not answer)`. If the user cancels, the\n" +
-			"result is \"User cancelled the questions. Proceed with your best judgment.\"\n" +
-			"\n" +
-			"Args:\n" +
-			"    questions: 1-4 questions. Each has an id, a short header, the question\n" +
-			"        text, optional 2-4 options, and an optional multiSelect flag.\n" +
-			"\n" +
-			"Returns:\n" +
-			"    The user's answers, one line per question in the order asked.", Params: []Param{
-			{Name: "questions", Type: "array", Description: "1-4 questions to show the user. Prefer 1 and never exceed 4. The UI already offers a free-form 'Type Something' row and a final submit/cancel step — do not add options like 'Type Something', 'Submit' or 'Cancel' yourself.", Items: json.RawMessage(`{
+		{Spec{Name: "AskUserQuestion", Description: `Ask the user for input and wait for a reply or cancellation. Prefer one question. Use unique
+question IDs and distinct option labels per question. Do not add options for free text,
+submit or cancel.`, Params: []Param{
+			{Name: "questions", Type: "array", Description: "1–4 questions in display order.", Items: json.RawMessage(`{
   "type": "object",
   "properties": {
     "id": {
@@ -79,7 +55,7 @@ func InstallBuiltins(registry *Registry) error {
           "label"
         ]
       },
-      "description": "2-4 options; each has a label and an optional description. Omit for a free-form-only question."
+      "description": "Offer 2–4 choices or omit for free-form input."
     }
   },
   "required": [
@@ -89,72 +65,35 @@ func InstallBuiltins(registry *Registry) error {
   ]
 }`)},
 		}}, askUser},
-		{Spec{Name: "Bash", Description: "Execute a shell command.\n" +
-			"\n" +
-			"Executed commands see `WING_SESSION_ID` and, when available, the batch's\n" +
-			"`WING_MODEL_NAME` and `WING_WORKSPACE`.\n" +
-			"\n" +
-			"Args:\n" +
-			"    command: The command to execute.\n" +
-			"    timeout: Maximum wait time in seconds (default 120). Pass a larger\n" +
-			"        value explicitly for builds, test suites, or large directory scans.\n" +
-			"\n" +
-			"Returns:\n" +
-			"    Command output with exit code.", Params: []Param{
+		{Spec{Name: "Bash", Description: `Run a command via /bin/sh -c in a fresh shell in the workspace. Invoke bash explicitly for
+Bash syntax. timeout is in seconds (default 120). Returns exit status, stdout and stderr.
+
+WING_SESSION_ID identifies this session. When available, WING_MODEL_ID (configured ID) and
+WING_MODEL_NAME (upstream name) identify the calling model. WING_WORKSPACE is the working
+directory. For multi-agent orchestration, see wing run --help.`, Params: []Param{
 			{Name: "command", Type: "string"},
 			{Name: "timeout", Type: "integer", Default: json.RawMessage(`120`)},
 			{Name: "description", Type: "string", Description: "简要说明本次工具调用的目的，控制在20个字以内", Default: json.RawMessage(`""`)},
 		}}, bash},
-		{Spec{Name: "Edit", Description: `Replace old_string with new_string. Exact match only. replace_all=True replaces all matches.
-
-Args:
-    path: Target file path.
-    old_string: Exact text to find (must be unique in file unless replace_all=True).
-    new_string: Replacement text.
-    replace_all: Replace all matches instead of requiring uniqueness.
-
-Returns:
-    Success with location and stats, or concise error with hints.`, Params: []Param{
+		{Spec{Name: "Edit", Description: `Replace nonempty old_string with new_string in a UTF-8 file. Match exactly once unless
+replace_all is true. Existing line endings are normalized to LF before matching. Returns
+location or replacement count and line stats.`, Params: []Param{
 			{Name: "path", Type: "string"},
 			{Name: "old_string", Type: "string"},
 			{Name: "new_string", Type: "string"},
 			{Name: "replace_all", Type: "boolean", Default: json.RawMessage(`false`)},
 		}}, state.edit},
-		{Spec{Name: "Glob", Description: `Find files matching glob pattern.
-
-Supports glob patterns like "**/*.py" or "src/**/*.ts".
-Returns matching file paths sorted by modification time (newest first).
-
-Args:
-    pattern: The glob pattern to match files against (e.g., "**/*.py").
-    path: The directory to search in. Defaults to current directory.
-    respect_gitignore: Whether to respect ignore rules (.gitignore, .ignore, etc).
-        Only effective in git repositories. Defaults to True.
-
-Returns:
-    List of matching file paths, one per line.`, Params: []Param{
+		{Spec{Name: "Glob", Description: `List up to 100 files matching a glob such as **/*.py under path, newest modification first.
+Includes hidden files. Set respect_gitignore=false to disable ripgrep ignore rules.`, Params: []Param{
 			{Name: "pattern", Type: "string"},
 			{Name: "path", Type: "string", Default: json.RawMessage(`"."`)},
 			{Name: "respect_gitignore", Type: "boolean", Default: json.RawMessage(`true`)},
 		}}, globFiles},
-		{Spec{Name: "Grep", Description: `Search file contents with regex pattern.
-
-Args:
-    pattern: The regular expression pattern to search for.
-    path: Directory or file to search in. Defaults to current directory.
-    glob: Glob pattern to filter files (e.g., "*.py", "*.ts"). Ignored if path is a file.
-    output_mode: "files_with_matches" (default), "content", or "count".
-    i: Case insensitive search.
-    head_limit: Max results to return (default 100).
-    respect_gitignore: Whether to respect ignore rules (.gitignore, .ignore, etc).
-        Only effective in git repositories. Defaults to True.
-    context: Number of lines to show before and after each match.
-        Only works with output_mode="content". Default is 0.
-
-Returns:
-    - files_with_matches: file paths containing the pattern
-    - content: file:line content for each match (with context if specified)
-    - count: file path and match count`, Params: []Param{
+		{Spec{Name: "Grep", Description: `Search a file or directory with ripgrep regexes, including hidden files. glob filters
+directory searches. Set i for case-insensitive search. output_mode selects files_with_matches
+(default), content (numbered lines with optional context, long lines may be omitted), or
+count (matching lines per file). head_limit caps output lines including context. Set
+respect_gitignore=false to disable ignore rules.`, Params: []Param{
 			{Name: "pattern", Type: "string"},
 			{Name: "path", Type: "string", Default: json.RawMessage(`"."`)},
 			{Name: "glob", Type: "string", Default: json.RawMessage(`"*"`)},
@@ -164,46 +103,16 @@ Returns:
 			{Name: "respect_gitignore", Type: "boolean", Default: json.RawMessage(`true`)},
 			{Name: "context", Type: "integer", Default: json.RawMessage(`0`)},
 		}}, grepFiles},
-		{Spec{Name: "Read", Description: `Read text or attach an image from a local file. Relative paths resolve against the workspace.
-
-PNG, JPEG, GIF and WebP are detected by content. Images require a vision model
-and are stored in the session media store. The result includes the attachment
-and a one-line [image: PATH | FORMAT WxH | SIZE | id ID | mtime MTIME] summary.
-The line options below apply only to text.
-
-Args:
-    path: File to read.
-    offset: Line number to start from (1-based). Negative counts from end (-1 = last line).
-    limit: Number of lines to read (capped at 2000).
-    line_numbers: Prefix each line with its line number.
-
-Text result:
-    [file: PATH | lines START-END/TOTAL | ENCODING | mtime MTIME]
-    Content...
-    [... N more lines]  # if truncated
-
-Text files larger than 64 MiB are refused. Use sed or Grep for a slice.
-A single line longer than 1 MiB is cut in place and marked
-` + "`… [line truncated: +N chars over MAX_LINE_BYTES]`" + ` (line count and TOTAL are
-unaffected). Result-level truncation still applies on top: a reply over the
-tool-result budget is reduced to head + tail with the full text saved to a
-temp file. Only the requested window is held in memory, and the scan runs off
-the event loop.
-
-Errors: "read_file: PATH: No such file|Is a directory|Permission denied|Not a regular file|Binary file"`, Params: []Param{
+		{Spec{Name: "Read", Description: `Read local text or attach a PNG, JPEG, GIF or WebP image (vision required). Relative paths
+use the workspace. For text, offset is 1-based or negative from EOF (-1 is last). limit is
+capped at 2,000 lines. Set line_numbers to show line numbers. Text files over 64 MiB are
+rejected. Long lines and large results may be truncated.`, Params: []Param{
 			{Name: "path", Type: "string"},
 			{Name: "offset", Type: "integer", Default: json.RawMessage(`1`)},
 			{Name: "limit", Type: "integer", Default: json.RawMessage(`2000`)},
 			{Name: "line_numbers", Type: "boolean", Default: json.RawMessage(`false`)},
 		}}, readFile},
-		{Spec{Name: "Write", Description: `Write content to file (overwrite).
-
-Args:
-    path: Target file path.
-    content: Content to write.
-
-Returns:
-    Success with stats, or error message.`, Params: []Param{
+		{Spec{Name: "Write", Description: `Create or overwrite the entire file with content. Creates missing parent directories.`, Params: []Param{
 			{Name: "path", Type: "string"},
 			{Name: "content", Type: "string"},
 		}}, state.write},

@@ -37,7 +37,7 @@ DEADLINE_SECONDS = 5.0
 #: 截断标记里的落盘提示（``wing.spill.SpillWriter.note()``）。
 MARKER_RE = re.compile(
     r"\.\.\. \[truncated, original length: (?P<length>\d+) chars, "
-    r"full result saved to: (?P<path>\S+?\.txt)\. Use Read tool to view it\.\]"
+    r"full result saved to: (?P<path>\S+?\.txt)\.\]"
 )
 
 
