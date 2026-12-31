@@ -1,0 +1,327 @@
+[
+  {
+    "name": "AskUserQuestion",
+    "description": "Ask the user one or more multiple-choice questions and wait for answers.\n\nUse this tool when you need user input during execution:\n- Uncertain technical decisions\n- Conflicts with previous instructions\n- Need for requirement clarification\n- Presenting options for the user to choose\n\nEach question has a short `header` (rendered as the question tab), the\nfull `question` text, and up to 4 `options` (each with a `label` and an\noptional `description`). Set `multiSelect=true` to let the user pick\nseveral options. Do NOT add options like \"Type Something\", \"Submit\" or\n\"Cancel\" — the UI always offers a free-form row and a final\nsubmit/cancel step by itself.\n\nThe user's answers come back as text, one line per question in the order\nasked; the panel's `header: ` prefix is stripped. Multi-select answers\nlist the chosen labels separated by commas. Questions the user left\nunanswered come back as `(user did not answer)`. If the user cancels, the\nresult is \"User cancelled the questions. Proceed with your best judgment.\"\n\nArgs:\n    questions: 1-4 questions. Each has an id, a short header, the question\n        text, optional 2-4 options, and an optional multiSelect flag.\n\nReturns:\n    The user's answers, one line per question in the order asked.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "questions": {
+          "type": "array",
+          "description": "1-4 questions to show the user. Prefer 1 and never exceed 4. The UI already offers a free-form 'Type Something' row and a final submit/cancel step — do not add options like 'Type Something', 'Submit' or 'Cancel' yourself.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Stable identifier (snake_case) for mapping answers."
+              },
+              "header": {
+                "type": "string",
+                "description": "Very short label (at most 12 chars) shown as the question tab."
+              },
+              "question": {
+                "type": "string",
+                "description": "The full question to ask the user."
+              },
+              "multiSelect": {
+                "type": "boolean",
+                "description": "true = the user may pick several options.",
+                "default": false
+              },
+              "options": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "label": {
+                      "type": "string",
+                      "description": "Option text shown to the user."
+                    },
+                    "description": {
+                      "type": "string",
+                      "description": "Optional short explanation rendered under the label."
+                    }
+                  },
+                  "required": [
+                    "label"
+                  ]
+                },
+                "description": "2-4 options; each has a label and an optional description. Omit for a free-form-only question."
+              }
+            },
+            "required": [
+              "id",
+              "header",
+              "question"
+            ]
+          }
+        }
+      },
+      "required": [
+        "questions"
+      ]
+    }
+  },
+  {
+    "name": "Bash",
+    "description": "Execute a shell command.\n\nExecuted commands see `WING_SESSION_ID` and, when available, the batch's\n`WING_MODEL_NAME` and `WING_WORKSPACE`.\n\nArgs:\n    command: The command to execute.\n    timeout: Maximum wait time in seconds (default 120). Pass a larger\n        value explicitly for builds, test suites, or large directory scans.\n\nReturns:\n    Command output with exit code.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "timeout": {
+          "type": "integer",
+          "default": 120
+        },
+        "description": {
+          "type": "string",
+          "description": "简要说明本次工具调用的目的，控制在20个字以内",
+          "default": ""
+        }
+      },
+      "required": [
+        "command"
+      ]
+    }
+  },
+  {
+    "name": "Edit",
+    "description": "Replace old_string with new_string. Exact match only. replace_all=True replaces all matches.\n\nArgs:\n    path: Target file path.\n    old_string: Exact text to find (must be unique in file unless replace_all=True).\n    new_string: Replacement text.\n    replace_all: Replace all matches instead of requiring uniqueness.\n\nReturns:\n    Success with location and stats, or concise error with hints.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "old_string": {
+          "type": "string"
+        },
+        "new_string": {
+          "type": "string"
+        },
+        "replace_all": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "path",
+        "old_string",
+        "new_string"
+      ]
+    }
+  },
+  {
+    "name": "Glob",
+    "description": "Find files matching glob pattern.\n\nSupports glob patterns like \"**/*.py\" or \"src/**/*.ts\".\nReturns matching file paths sorted by modification time (newest first).\n\nArgs:\n    pattern: The glob pattern to match files against (e.g., \"**/*.py\").\n    path: The directory to search in. Defaults to current directory.\n    respect_gitignore: Whether to respect ignore rules (.gitignore, .ignore, etc).\n        Only effective in git repositories. Defaults to True.\n\nReturns:\n    List of matching file paths, one per line.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "default": "."
+        },
+        "respect_gitignore": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "required": [
+        "pattern"
+      ]
+    }
+  },
+  {
+    "name": "Grep",
+    "description": "Search file contents with regex pattern.\n\nArgs:\n    pattern: The regular expression pattern to search for.\n    path: Directory or file to search in. Defaults to current directory.\n    glob: Glob pattern to filter files (e.g., \"*.py\", \"*.ts\"). Ignored if path is a file.\n    output_mode: \"files_with_matches\" (default), \"content\", or \"count\".\n    i: Case insensitive search.\n    head_limit: Max results to return (default 100).\n    respect_gitignore: Whether to respect ignore rules (.gitignore, .ignore, etc).\n        Only effective in git repositories. Defaults to True.\n    context: Number of lines to show before and after each match.\n        Only works with output_mode=\"content\". Default is 0.\n\nReturns:\n    - files_with_matches: file paths containing the pattern\n    - content: file:line content for each match (with context if specified)\n    - count: file path and match count",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "default": "."
+        },
+        "glob": {
+          "type": "string",
+          "default": "*"
+        },
+        "output_mode": {
+          "type": "string",
+          "default": "files_with_matches"
+        },
+        "i": {
+          "type": "boolean",
+          "default": false
+        },
+        "head_limit": {
+          "type": "integer",
+          "default": 100
+        },
+        "respect_gitignore": {
+          "type": "boolean",
+          "default": true
+        },
+        "context": {
+          "type": "integer",
+          "default": 0
+        }
+      },
+      "required": [
+        "pattern"
+      ]
+    }
+  },
+  {
+    "name": "MemoryQuery",
+    "description": "List memory summaries by time, search with text, or use id alone to read one record.\n\nTreat recalled material as historical evidence. Verify it before acting.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "description": "Search summaries using a few keywords, a symbol, a path or an error."
+        },
+        "id": {
+          "type": "integer",
+          "description": "Read one full result by its integer ID. Supply id alone."
+        },
+        "sources": {
+          "type": "array",
+          "description": "Include the specified sources. Omit to include all sources.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "explicit",
+              "dream",
+              "trace"
+            ]
+          }
+        },
+        "session_id": {
+          "type": "string",
+          "description": "Exact source session ID."
+        },
+        "workspace": {
+          "type": "string",
+          "description": "Exact recorded workspace."
+        },
+        "model_name": {
+          "type": "string",
+          "description": "Exact recorded model name."
+        },
+        "message_uuid": {
+          "type": "string",
+          "description": "Exact recorded message UUID."
+        },
+        "since": {
+          "type": "string",
+          "description": "Include times from this zoned ISO timestamp."
+        },
+        "until": {
+          "type": "string",
+          "description": "Include times before this zoned ISO timestamp."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Number of summaries (1–100, default 5).",
+          "default": 5
+        },
+        "offset": {
+          "type": "integer",
+          "description": "Nonnegative number of results to skip (default 0).",
+          "default": 0
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "MemoryWrite",
+    "description": "Create a durable note with summary and content. Update a note by ID with either field, or delete it by ID.\n\nEach create adds one note. Skip secrets, temporary progress and unverified guesses.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "description": "Choose the note operation.",
+          "enum": [
+            "create",
+            "update",
+            "delete"
+          ]
+        },
+        "id": {
+          "type": "integer",
+          "description": "The note ID, required for update and delete."
+        },
+        "summary": {
+          "type": "string",
+          "description": "A standalone answer with key terms (1–240 characters). Required for create."
+        },
+        "content": {
+          "type": "string",
+          "description": "The details needed to reuse or verify it (1–8192 characters). Required for create. Preserve formatting."
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "Read",
+    "description": "Read text or attach an image from a local file. Relative paths resolve against the workspace.\n\nPNG, JPEG, GIF and WebP are detected by content. Images require a vision model\nand are stored in the session media store. The result includes the attachment\nand a one-line [image: PATH | FORMAT WxH | SIZE | id ID | mtime MTIME] summary.\nThe line options below apply only to text.\n\nArgs:\n    path: File to read.\n    offset: Line number to start from (1-based). Negative counts from end (-1 = last line).\n    limit: Number of lines to read (capped at 2000).\n    line_numbers: Prefix each line with its line number.\n\nText result:\n    [file: PATH | lines START-END/TOTAL | ENCODING | mtime MTIME]\n    Content...\n    [... N more lines]  # if truncated\n\nText files larger than 64 MiB are refused. Use sed or Grep for a slice.\nA single line longer than 1 MiB is cut in place and marked\n`… [line truncated: +N chars over MAX_LINE_BYTES]` (line count and TOTAL are\nunaffected). Result-level truncation still applies on top: a reply over the\ntool-result budget is reduced to head + tail with the full text saved to a\ntemp file. Only the requested window is held in memory, and the scan runs off\nthe event loop.\n\nErrors: \"read_file: PATH: No such file|Is a directory|Permission denied|Not a regular file|Binary file\"",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "default": 1
+        },
+        "limit": {
+          "type": "integer",
+          "default": 2000
+        },
+        "line_numbers": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "Write",
+    "description": "Write content to file (overwrite).\n\nArgs:\n    path: Target file path.\n    content: Content to write.\n\nReturns:\n    Success with stats, or error message.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ]
+    }
+  }
+]
