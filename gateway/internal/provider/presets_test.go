@@ -68,8 +68,49 @@ func TestChatPresetsKeepExplicitOptions(t *testing.T) {
 			}
 			call.Thinking, call.ReasoningEffort = ptr(true), ptr("low")
 			body = decodeBody(t, prepare(t, client, call))
-			if body["enable_thinking"] != true || body["reasoning_effort"] != "low" {
-				t.Fatalf("lost session override: %v", body)
+			if body["enable_thinking"] != json.Number("0") || body["reasoning_effort"] != "low" ||
+				body["thinking"].(map[string]any)["type"] != "disabled" || body["preserve_thinking"] != false {
+				t.Fatalf("lost explicit thinking or session effort: %v", body)
+			}
+		})
+	}
+}
+
+func TestChatThinkingToggle(t *testing.T) {
+	for _, tc := range []struct {
+		base, extra string
+		on, off     map[string]any
+	}{
+		{"https://API.OPENAI.COM:443/v1", "", map[string]any{}, map[string]any{}},
+		{"https://api.deepseek.com/v1", "",
+			map[string]any{"thinking": map[string]any{"type": "enabled"}},
+			map[string]any{"thinking": map[string]any{"type": "disabled"}}},
+		{"https://api.deepseek.com", `{"thinking":null}`, map[string]any{"thinking": nil}, map[string]any{"thinking": nil}},
+		{"https://api.openai.com.example.test/v1", `{"enable_thinking":false}`,
+			map[string]any{"enable_thinking": true, "preserve_thinking": true},
+			map[string]any{"enable_thinking": false, "preserve_thinking": true}},
+	} {
+		t.Run(tc.base, func(t *testing.T) {
+			client := newClient(t, provider.Config{BaseURL: tc.base, ExtraBody: json.RawMessage(tc.extra), ExplicitCacheMode: ptr(false)})
+			call := provider.Call{Model: "chosen", SessionID: "session"}
+			baseline := prepare(t, client, call)
+			for _, enabled := range []bool{true, false} {
+				call.Thinking = &enabled
+				body := decodeBody(t, prepare(t, client, call))
+				delete(body, "model")
+				delete(body, "messages")
+				delete(body, "stream")
+				want := tc.off
+				if enabled {
+					want = tc.on
+				}
+				if !reflect.DeepEqual(body, want) {
+					t.Errorf("thinking=%v: got %v, want %v", enabled, body, want)
+				}
+			}
+			call.Thinking = nil
+			if after := prepare(t, client, call); string(after.Body) != string(baseline.Body) {
+				t.Fatal("session toggle changed provider defaults")
 			}
 		})
 	}
