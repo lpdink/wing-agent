@@ -483,7 +483,7 @@ async def test_tool_result_truncation_policy_switches_at_runtime(probe: Probe) -
     match = MARKER_RE.search(truncated)
     assert match is not None, truncated
     keep = TRUNCATE_LIMITS["keep_chars"]
-    saved = re.search(r"full result saved to: (?P<path>.+?)\. Use Read tool", truncated)
+    saved = re.search(r"full result saved to: (?P<path>.+?)\.\]", truncated)
     assert saved is not None, truncated
     full_path = saved.group("path")
     assert str(tmp_dir) in full_path, full_path

@@ -131,7 +131,7 @@ func (s *spillFile) note() string {
 		return "full result could not be saved to disk."
 	}
 	if s.capped {
-		return fmt.Sprintf("full result saved to: %s but capped at the %d bytes spill cap. Use Read tool to view it.", s.path, spillCapBytes)
+		return fmt.Sprintf("full result saved to: %s but capped at the %d bytes spill cap.", s.path, spillCapBytes)
 	}
-	return "full result saved to: " + s.path + ". Use Read tool to view it."
+	return "full result saved to: " + s.path + "."
 }

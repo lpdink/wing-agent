@@ -103,3 +103,14 @@ func TestBashDoesNotTrimCommandsForApproval(t *testing.T) {
 		t.Fatalf("empty: %+v", r)
 	}
 }
+
+func TestBashModelIDIsBatchLocal(t *testing.T) {
+	t.Setenv("WING_MODEL_ID", "outer")
+	s := builtinsForTest(t, "Bash")
+	for _, id := range []string{"", "configured-id"} {
+		r := execute(t, s, Invocation{CWD: t.TempDir(), Yolo: true, ModelID: id, Model: "upstream"}, "Bash", `{"command":"printf '%s/%s' \"$WING_MODEL_ID\" \"$WING_MODEL_NAME\""}`)
+		if !r.Success || !strings.HasSuffix(r.Content, "\n"+id+"/upstream") {
+			t.Fatalf("batch %q: %+v", id, r)
+		}
+	}
+}

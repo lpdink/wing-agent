@@ -24,7 +24,10 @@ RUNTIME_KEY = "probe-memory-tool-runtime"
 pytestmark = pytest.mark.asyncio
 
 
-@pytest.mark.probe_env(models=[{"id": "memory-a", "name": MODEL_A}, MODEL_B])
+@pytest.mark.probe_env(
+    models=[{"id": "memory-a", "name": MODEL_A}, MODEL_B],
+    env_overrides={"WING_MODEL_ID": "stale-id"},
+)
 async def test_memory_round_trip_and_frozen_tool_batch(probe: Probe) -> None:
     http = probe.driver_required.http
     human_note = {
@@ -44,7 +47,7 @@ async def test_memory_round_trip_and_frozen_tool_batch(probe: Probe) -> None:
     }
     workspace_b = probe.workspace / "other"
     workspace_b.mkdir()
-    command = 'cd / && printf "%s\\n%s\\n%s\\n" "$WING_SESSION_ID" "$WING_MODEL_NAME" "$WING_WORKSPACE"'
+    command = 'cd / && printf "%s\\n" "$WING_SESSION_ID" "$WING_MODEL_ID" "$WING_MODEL_NAME" "$WING_WORKSPACE"'
     probe.register(
         MODEL_A,
         Turn.of(
@@ -85,9 +88,12 @@ async def test_memory_round_trip_and_frozen_tool_batch(probe: Probe) -> None:
     )
     assert "QuartzBodyMarker" not in recalled, recalled
     bash_stdout = results["Bash"]["tool_result"].splitlines()[1:]
-    assert bash_stdout == [session.session_id, MODEL_A, str(probe.workspace)], (
-        bash_stdout
-    )
+    assert bash_stdout == [
+        session.session_id,
+        "memory-a",
+        MODEL_A,
+        str(probe.workspace),
+    ], bash_stdout
     assert (await session.info())["model"] == MODEL_B
 
     saved = await http.request("POST", SEARCH, body={"text": "--amethyst-probe"})

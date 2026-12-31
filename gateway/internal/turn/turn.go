@@ -23,6 +23,7 @@ import (
 type Binding struct {
 	Model           string
 	Provider        string
+	IdentifyModel   func(provider, name string) (string, bool)
 	Thinking        *bool
 	Effort          *string
 	System          conversation.SystemPrompt
@@ -105,7 +106,7 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 			result.Subtype = "error_max_turns"
 			return maxTurnsError(*limit)
 		}
-		message, confirmed, err := r.generate(ctx, active, binding, result)
+		message, confirmed, err := r.generate(ctx, active, &binding, result)
 		if err != nil {
 			return err
 		}
@@ -128,6 +129,7 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 			}
 			// Model and cwd are the facts captured when this assistant call began.
 			current.Invocation.Model = binding.Model
+			current.Invocation.ModelID = binding.Invocation.ModelID
 			current.Invocation.CWD = ""
 			if message.Workspace != nil {
 				current.Invocation.CWD = *message.Workspace

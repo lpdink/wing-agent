@@ -157,6 +157,7 @@ def test_env_vars_isolate_outer_session_context(
         "COVERAGE_PROCESS_START": "/stale-coverage",
         "PYTHONPATH": "/stale-path",
         "WING_MODEL_NAME": "stale-model",
+        "WING_MODEL_ID": "stale-id",
         "WING_WORKSPACE": "/stale-workspace",
     }
     for key in overrides:

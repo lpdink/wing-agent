@@ -123,9 +123,7 @@ func checkReadMode(path string, mode fs.FileMode) error {
 }
 
 func readTooLarge(path string, size int64) error {
-	quoted := shellQuote(path)
-	return fail("read_file: %s: %s exceeds the %s read gate (MAX_READ_BYTES).\nRead a slice instead, e.g.: sed -n '1,20p' %s\nor grep it: Grep with pattern=... path=%s",
-		path, media.FormatSize(size), media.FormatSize(maxReadBytes), quoted, quoted)
+	return fail("read_file: %s: %s exceeds the %s read limit.", path, media.FormatSize(size), media.FormatSize(maxReadBytes))
 }
 
 var errReadEncoding = errors.New("invalid UTF-8")
