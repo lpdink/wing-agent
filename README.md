@@ -43,39 +43,42 @@ Wing is [open source](LICENSE) and experimental. Expect breaking changes before 
 **Already use Wing?** Finish active work, stop the old gateway, verify lock release
 and [make a cold backup](docs/upgrade.md#stop-and-back-up) before replacing either
 command. Follow [Changing an installation](docs/install.md#changing-an-installation)
-to upgrade both together. Coming from 0.10.0? Read the [migration guide](docs/upgrade.md).
+to upgrade both together.
 
 **Fresh install** · Linux x86-64 (glibc 2.28+) or Apple silicon (macOS 13+, native arm64 shell).
 You'll need `curl`, `unzip` and Perl 5. No Python or sudo required.
 [Requirements](docs/install.md#requirements) · [Inspect the installer](site/install.sh) · [Build from source](#developing)
 
+The installer verifies both downloads from the [latest stable release](https://github.com/lpdink/wing-agent/releases/latest)
+against GitHub’s SHA-256 hashes. The default directory is `~/.wing`. For a custom
+location, export an absolute `WING_HOME` **before installing** and keep it set
+in every terminal.
+
 ```sh
 curl -fsSL https://lpdink.github.io/wing-agent/install.sh | sh
 ```
 
-The installer fetches the [latest stable release](https://github.com/lpdink/wing-agent/releases/latest),
-checks both downloads against GitHub’s SHA-256 hashes and leaves your shell profile
-alone. Check your version first. These steps use the default `WING_HOME` of `~/.wing`.
+The wizard turns Fleet and YOLO off in its new template. In existing or manual
+configurations, **[Fleet](#fleet-gateways) defaults to trying SSH aliases** if
+`fleet.enabled` is omitted.
+
+**In the same terminal**, run the installer’s `export PATH` line before starting
+Wing in a trusted directory. The gateway inherits this `PATH` so agents can run
+`wing` from Bash. For the default installation, run both lines together.
 
 ```sh
-~/.wing/bin/wing --version
-```
-
-The four-step wizard is new in **Wing 0.12**. If you got 0.11, read the
-[0.11 README](https://github.com/lpdink/wing-agent/blob/v0.11.0/README.md#quick-start)
-before launching. **[Fleet](#fleet-gateways) tries SSH aliases by default when
-`fleet.enabled` is omitted.** The 0.12 wizard explicitly turns Fleet and YOLO
-off in its new template.
-
-Open the terminal UI in a trusted directory. The wizard labels are in Chinese.
-
-```sh
+export PATH="$HOME/.wing/bin:$PATH"
 ~/.wing/bin/wing
 ```
 
+For a custom install, use `export PATH="$WING_HOME/bin:$PATH"` followed by
+`"$WING_HOME/bin/wing"`.
+
+The wizard labels are in Chinese.
+
 1. Under **选择服务**, use ↑ / ↓ to choose **OpenAI**, **Anthropic** or **DeepSeek** and press Enter.
 2. Press Enter to accept the official **Base URL** or paste a trusted compatible base URL and press Enter.
-3. Paste your **API key** and press Enter. Wing masks it on screen and stores it in `~/.wing/core/config.yaml`.
+3. Paste your **API key** and press Enter. Wing masks it on screen and saves it in `core/config.yaml` under your Wing home.
 4. Under **模型名**, enter the API name of a tool-capable model available to your account, such as [`deepseek-flash`](https://api-docs.deepseek.com/api/create-chat-completion/) for DeepSeek. Press Enter to save.
 
 | Provider | Official base URL | Wing appends |
@@ -87,15 +90,11 @@ Open the terminal UI in a trusted directory. The wizard labels are in Chinese.
 Setup saves locally. Send `Reply with one word for flight.` to check
 that the key and model work. Your provider may receive file contents and charge
 for usage. Keep the gateway on loopback. Authentication is off by default.
+See [OpenAI and DeepSeek options](#openai-and-deepseek-options) before using `/think`.
 
-In a second terminal, use the installer's `export` line. Add it to your shell
-profile to keep `wing` on `PATH` in future windows.
-
-```sh
-export PATH="$HOME/.wing/bin:$PATH"
-wing status
-wing models
-```
+In each new terminal, repeat the installer’s `export PATH` line or add it to your
+shell profile. Check the running gateway with `wing status` and the configured
+models with `wing models`.
 
 <details>
 <summary>Alternative fresh installs with pip or uv, including uv tool</summary>
@@ -114,14 +113,14 @@ uv tool install wing-cli==X.Y.Z --with-executables-from wing-gateway==X.Y.Z
 ```
 
 Check both paths with `command -v wing wing-gateway`, then run `wing --version`
-and follow the version and Fleet guidance above before starting `wing`.
+and check [Fleet](#fleet-gateways) before starting `wing`.
 
 </details>
 
 ## The last seat
 
 A flight has one seat left. **Can you sell it?** Give the policy to one agent
-and the booking function to another. Run this in the second terminal.
+and the booking function to another. Open a second terminal with `wing` on `PATH`.
 
 **New `wing run` and `wing -p` sessions skip Bash approvals (YOLO).** This
 example gives each agent only `Read`. It can still read outside the temporary
@@ -150,7 +149,6 @@ interrupts active turns.
 In a fresh window, find both jobs again, even if they've finished.
 
 ```sh
-export PATH="$HOME/.wing/bin:$PATH"
 wing ps --tag last-seat
 ```
 
@@ -180,6 +178,10 @@ remove the two files and the printed demo directory. Wing stores history separat
 An agent with Bash can also use `wing run` to delegate work. `wing ps --tree`
 shows the parent and children. By default a child requests a notification to
 its parent when it asks a question or settles. Check `notify` on the receipt.
+
+If the gateway started before you set `PATH`, changing it in another terminal
+won’t update the running gateway. In the agent’s Bash commands, use
+`~/.wing/bin/wing run` or the full path to your custom installation.
 
 | In a shell, replace the uppercase IDs | What you get |
 | --- | --- |
@@ -238,6 +240,21 @@ The agent references a declared model ID (defaults to the model name). Use
 settings that apply to new sessions or need `wing restart`. TUI preferences
 live in `$WING_HOME/tui/config.yaml`. For the `anthropic` protocol, set the
 provider's `max_tokens` and use its Messages API base URL.
+
+### OpenAI and DeepSeek options
+
+For `protocol: openai` on `api.openai.com` and `api.deepseek.com`, Wing skips
+automatic `enable_thinking`, `preserve_thinking` and `cache_control` fields.
+With `explicit_cache_mode` enabled, Wing uses the session ID as OpenAI’s
+`prompt_cache_key` if the ID exists and you haven’t supplied a key.
+It never adds that key automatically for DeepSeek.
+
+**Even `/think off` sends `enable_thinking`.** `/think high` also sets
+`reasoning_effort`. Use `/think` without arguments to check the current setting.
+Strict endpoints may reject these overrides or unsupported fields supplied via
+`extra_body`. To turn off [DeepSeek thinking mode](https://api-docs.deepseek.com/guides/thinking_mode),
+leave the session override unset and add `extra_body: {thinking: {type: disabled}}`
+to the provider in YAML. Use `enabled` to turn it on.
 
 ### Bash approvals
 
@@ -307,7 +324,7 @@ See the detailed reference and local benchmark instructions in the [memory guide
 
 ### Fleet gateways
 
-The 0.12 first-run wizard writes `fleet.enabled: false` in its new template.
+The first-run wizard writes `fleet.enabled: false` in its new template.
 **Omitting the setting enables Fleet.** Check existing or hand-written YAML
 before starting the gateway. To stay local, set `enabled: false` under `fleet`
 as in the [configuration example](#configuration).

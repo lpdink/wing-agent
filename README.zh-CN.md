@@ -33,31 +33,30 @@
 
 ## 快速上手
 
-**已在用 Wing？** 先等任务结束，停止旧网关，确认进程退出、锁已释放，再[冷备全部数据](docs/upgrade.md#stop-and-back-up)。按[更换安装版本](docs/install.md#changing-an-installation)同步升级两个命令。0.10.0 用户请先读[迁移指南](docs/upgrade.md)。Wing 仍在实验期，1.0 前可能有不兼容变更。
+**已在用 Wing？** 先等任务结束，停止旧网关，确认进程退出、锁已释放，再[冷备全部数据](docs/upgrade.md#stop-and-back-up)。按[更换安装版本](docs/install.md#changing-an-installation)同步升级两个命令。Wing 仍在实验期，1.0 前可能有不兼容变更。
 
 **全新安装**支持 Linux x86-64（glibc 2.28+）和 Apple 芯片的 Mac（macOS 13+，原生 arm64 Shell）。需要 `curl`、`unzip` 和 Perl 5，无需 Python 或 sudo。[安装条件](docs/install.md#requirements) · [查看脚本](site/install.sh) · [源码构建](gateway/README.md#原生构建与启动)
+
+安装器按 GitHub 提供的 SHA-256 校验[最新正式版](https://github.com/lpdink/wing-agent/releases/latest)的两个下载包。默认目录为 `~/.wing`。如需自定义目录，请在**安装前**将 `WING_HOME` 设为绝对路径并导出，并在每个终端保持相同设置。
 
 ```sh
 curl -fsSL https://lpdink.github.io/wing-agent/install.sh | sh
 ```
 
-脚本安装[最新正式版](https://github.com/lpdink/wing-agent/releases/latest)，按 GitHub 提供的 SHA-256 校验两个下载包，保留你的 Shell 配置。以下使用默认目录 `~/.wing`。先看装到了哪个版本。
+向导生成的新模板会关闭 Fleet 和 YOLO。已有或手写配置省略 `fleet.enabled` 时，[Fleet](README.md#fleet-gateways) 默认开启，可能尝试连接所有发现的 SSH 别名，并触发 SSH 配置中的 `ProxyCommand` 或 `Match exec`。只用本机时，启动前在网关配置的 `fleet` 下设置 `enabled: false`。
+
+**在同一个终端**先执行安装器输出的 `export PATH` 命令，再在可信目录启动 Wing。网关会继承这个 `PATH`，智能体就能直接在 Bash 里调用 `wing`。使用默认目录时，依次执行下面两行。
 
 ```sh
-~/.wing/bin/wing --version
-```
-
-四步向导从 **0.12** 开始提供。若装到 0.11，请在启动前参阅 [0.11 说明](https://github.com/lpdink/wing-agent/blob/v0.11.0/README.md#quick-start)。**0.12 向导生成的新模板会关闭 Fleet 和 YOLO。** 已有或手写配置省略 `fleet.enabled` 时，[Fleet](README.md#fleet-gateways) 默认开启，可能尝试连接所有发现的 SSH 别名，并触发 SSH 配置中的 `ProxyCommand` 或 `Match exec`。只用本机时，启动前在网关配置的 `fleet` 下设置 `enabled: false`。
-
-在可信目录打开终端界面。
-
-```sh
+export PATH="$HOME/.wing/bin:$PATH"
 ~/.wing/bin/wing
 ```
 
+自定义安装目录时，请改用 `export PATH="$WING_HOME/bin:$PATH"`，再运行 `"$WING_HOME/bin/wing"`。
+
 1. 在**选择服务**页用 ↑ / ↓ 选 OpenAI、Anthropic 或 DeepSeek，按回车。
 2. 在 **Base URL** 页直接回车用官方地址，也可粘贴可信的兼容服务地址后回车。下表最后一列由 Wing 自动追加。
-3. 粘贴 **API Key** 后回车。密钥在屏幕上遮蔽，保存到 `~/.wing/core/config.yaml`。
+3. 粘贴 **API Key** 后回车。密钥在屏幕上遮蔽，保存到 Wing 目录下的 `core/config.yaml`。
 4. 在**模型名**一栏填入账号可用、支持工具调用的模型 API 名称，例如 DeepSeek 的 [`deepseek-flash`](https://api-docs.deepseek.com/api/create-chat-completion/)。回车保存。
 
 | 服务 | 官方地址 | 自动追加 |
@@ -68,17 +67,17 @@ curl -fsSL https://lpdink.github.io/wing-agent/install.sh | sh
 
 向导保存时不会联网验证。进入对话后，发一句「用一个字形容飞行」试试。模型服务商可能收到文件内容并计费。网关默认关闭鉴权，请保持回环监听。
 
-另开一个终端，执行安装器输出的 `export` 命令。想让新窗口也能直接用 `wing`，把第一行加入 Shell 启动文件。
+每次新开终端时，再执行一遍安装器输出的 `export PATH` 命令，也可以把它加入 Shell 启动文件。用 `wing status` 查看网关状态，用 `wing models` 查看已配置的模型。
 
-```sh
-export PATH="$HOME/.wing/bin:$PATH"
-wing status
-wing models
-```
+### OpenAI 和 DeepSeek 选项
+
+使用 `protocol: openai` 连接 `api.openai.com` 或 `api.deepseek.com` 时，Wing 不会自动添加 `enable_thinking`、`preserve_thinking` 或 `cache_control`。开启 `explicit_cache_mode` 后，若有会话 ID 且未指定 `prompt_cache_key`，Wing 会用会话 ID 为 OpenAI 填入该字段。连接 DeepSeek 时，Wing 不会自动添加缓存键。
+
+**即使 `/think off` 也会发送 `enable_thinking`。** `/think high` 还会设置 `reasoning_effort`。只想查看当前设置时，输入不带参数的 `/think`。严格校验的服务可能拒绝这些显式选项或 `extra_body` 中不支持的字段。要关闭 [DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode)，请保持会话开关未设置，在 YAML 对应的服务商下添加 `extra_body: {thinking: {type: disabled}}`，改成 `enabled` 即可开启。
 
 ## 最后一个座位
 
-航班只剩一个座位，还能卖吗？让一个智能体读售票规则，另一个读订票函数。在刚开的终端里运行下面的命令。
+航班只剩一个座位，还能卖吗？让一个智能体读售票规则，另一个读订票函数。另开一个已将 `wing` 加入 `PATH` 的终端，运行下面的命令。
 
 **`wing run` 和 `wing -p` 新建的会话会跳过 Bash 确认（YOLO）。** 这里仅给两个智能体 `Read` 工具。它仍能读取临时目录外的文件，请使用只能访问可分享数据的账号。
 
@@ -102,7 +101,6 @@ wing models
 换一个窗口，按标签找回两份任务，已经结束的也能看到。
 
 ```sh
-export PATH="$HOME/.wing/bin:$PATH"
 wing ps --tag last-seat
 ```
 
@@ -122,6 +120,8 @@ wing ps --tag last-seat
 ## 让智能体也来派活
 
 普通 Shell 里启动的两个会话各有自己的上下文。给智能体 Bash 工具，它也能调用 `wing run`。用 `wing ps --tree` 查看谁派了谁。子会话默认申请在提问或收尾时通知上级，登记结果见回执的 `notify`。
+
+如果启动网关时还没设置 `PATH`，在另一个终端补设不会影响运行中的网关。智能体可在 Bash 里用 `~/.wing/bin/wing run`，自定义安装请使用对应的完整路径。
 
 把命令中的大写占位符换成会话 ID。写脚本时，在派工命令上加 `--json`，就能从回执里取出 `.session_id`。
 
