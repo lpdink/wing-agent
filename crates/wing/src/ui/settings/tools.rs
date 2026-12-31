@@ -3,7 +3,7 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::text::{clamp_line, single_row, wrap_rows};
+use super::text::{clamp_line, display_width, single_row, wrap_rows};
 use crate::config::ThemePalette;
 use crate::render::markdown::truncate_left_to_display_width;
 use crate::shared::panels::settings::ToolPicker;
@@ -37,6 +37,9 @@ fn detail_rows(height: usize) -> usize {
 }
 
 pub(super) fn viewport(picker: &ToolPicker, height: usize) -> usize {
+    if picker.conflict.is_some() {
+        return height.saturating_sub(3);
+    }
     height.saturating_sub(1 + usize::from(picker.status.is_some()) + detail_rows(height))
 }
 
@@ -51,7 +54,26 @@ pub(super) fn lines(
         .fg(palette.accent)
         .add_modifier(Modifier::BOLD);
     let mut lines = Vec::new();
-    if let Some(status) = picker.status {
+    if let Some([first, second]) = &picker.conflict {
+        let error = Style::default()
+            .fg(palette.danger)
+            .add_modifier(Modifier::BOLD);
+        let pair = format!(" {first} ↔ {second}").replace(char::is_control, "�");
+        if display_width(&pair) <= width {
+            lines.push(Line::styled(" 模型名冲突，请取消一项", error));
+            lines.push(Line::styled(pair, error));
+        } else {
+            // 长引用各占一行，优先保留能区分远程宿主的命名空间。
+            for (prefix, name) in [(" 模型名冲突 · ", first), (" 请取消一项 · ", second)]
+            {
+                let name = single_row(
+                    &name.replace(char::is_control, "�"),
+                    width.saturating_sub(display_width(prefix)),
+                );
+                lines.push(Line::styled(format!("{prefix}{name}"), error));
+            }
+        }
+    } else if let Some(status) = picker.status {
         lines.push(Line::styled(
             format!(" {status}"),
             Style::default().fg(palette.warning),
@@ -120,6 +142,9 @@ pub(super) fn lines(
             line.push_span(Span::styled(format!("{}{desc}", " ".repeat(pad)), dim));
         }
         lines.push(line);
+    }
+    if picker.conflict.is_some() {
+        return lines;
     }
     let active = picker.choice(picker.cursor);
     let detail = if !active.registered {

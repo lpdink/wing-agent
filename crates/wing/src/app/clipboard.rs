@@ -1,7 +1,7 @@
 //! App 侧的粘贴通道边界：两条读取通道（OSC 5522 的 `TermEvent::Clipboard`，本地
 //! 读取的 `FetchPayload::ClipboardPaste`）在这里汇进同一个落点。
 //!
-//! 文本与 bracketed paste 走**同一个**入口（[`App::handle_paste`]），语义逐点等价；
+//! OSC 文本在事件起始时绑定输入目标，交付时校验设置实例；
 //! 图片走一条**单并发流水线**：占位符 chip 先落地（粘贴那一刻）→ 字节到齐 → 后台压缩
 //! → 原地翻成正式 chip（见 `ui/input_area/image.rs`）。失败一律降级为 toast + 原地
 //! 的 `✗`，绝不动用户已有内容。
@@ -61,13 +61,26 @@ pub struct PendingClipboardImage {
 }
 
 impl App {
-    /// `TermEvent::Clipboard` 的分派：读的生命周期五态（见 [`ClipboardEvent`]）。
+    /// `TermEvent::Clipboard` 的分派：读的生命周期（见 [`ClipboardEvent`]）。
     pub(crate) fn handle_clipboard(&mut self, event: ClipboardEvent) {
         match event {
+            ClipboardEvent::PasteStarted(target) => {
+                let destination = match &self.settings_panel {
+                    Some(panel) => panel.paste_target().map(Some),
+                    None => Some(None),
+                };
+                if let Some(destination) = destination {
+                    let _ = target.set(destination);
+                }
+            }
             ClipboardEvent::ImageReadStarted { mime } => self.on_clipboard_image_started(mime),
             ClipboardEvent::ReadProgress { received } => self.on_clipboard_image_progress(received),
             ClipboardEvent::Delivered(payload) => match payload {
-                ClipboardPayload::Text(text) => self.handle_paste(&text),
+                ClipboardPayload::Text(text, target) => match target.get() {
+                    Some(Some(id)) => self.handle_settings_paste(*id, Ok(text)),
+                    Some(None) if self.settings_panel.is_none() => self.handle_paste(&text),
+                    _ => {}
+                },
                 ClipboardPayload::Image { bytes, mime, name } => {
                     self.on_clipboard_image_delivered(bytes, mime, name)
                 }

@@ -1163,3 +1163,58 @@ fn wrapped_editor_keeps_one_visible_cursor_and_never_exposes_a_pasted_secret() {
     );
     assert!(!narrow.contains("mock") && !narrow.contains("secret"));
 }
+
+#[test]
+fn tool_conflict_stays_visible_until_resolved_and_does_not_modify_the_document() {
+    use crate::shared::panels::settings::test_support::tool_catalog;
+    use crossterm::event::KeyCode;
+    let mut state = fx::product_state();
+    state.values["agents"][0]["tools"] = serde_json::json!(["default.Read", "Read"]);
+    let mut panel =
+        SettingsPanel::new(&fx::product_schema(), state, None, View::Tree).with_tool_picker();
+    let gateway = fx::product_catalog();
+    let catalogs = SettingsCatalogs::new(&gateway, None);
+    fx::open_editor(&mut panel, "agents[].tools");
+    let id = panel.tool_picker().unwrap().id;
+    let mut catalog = tool_catalog();
+    catalog
+        .tools
+        .iter_mut()
+        .find(|tool| tool.ref_field == "lab.Lookup")
+        .unwrap()
+        .llm_name = "Read".into();
+    panel.receive_tools(id, Some(catalog));
+    panel.insert_paste("lab");
+    fx::press(&mut panel, KeyCode::Char(' '));
+    fx::press(&mut panel, KeyCode::Enter);
+    assert_eq!(panel.dirty_count(), 0);
+    assert_eq!(panel.tool_picker().unwrap().selected_count(), 2);
+    let conflict = render(&panel, catalogs, 40, 10);
+    for part in [
+        "模型名冲突",
+        "Read ↔ lab.Lookup",
+        "❯ [✓] lab.Lookup",
+        "Esc 取消",
+    ] {
+        assert!(conflict.contains(part), "{conflict}");
+    }
+    let tiny = render(&panel, catalogs, 19, 12);
+    assert!(
+        tiny.contains("模型名冲突") && tiny.contains("la…"),
+        "{tiny}"
+    );
+    assert_eq!(tree_viewport_rows(&panel, Rect::new(0, 0, 40, 10)), 1);
+    fx::press_with(&mut panel, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    fx::press(&mut panel, KeyCode::Char(' '));
+    assert!(!render(&panel, catalogs, 40, 10).contains("模型名冲突"));
+    fx::press(&mut panel, KeyCode::Enter);
+    let SettingsAction::Save { gateway, .. } =
+        panel.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+    else {
+        panic!("expected save")
+    };
+    assert_eq!(
+        gateway["agents"][0]["tools"],
+        serde_json::json!(["lab.Lookup"])
+    );
+}

@@ -3218,8 +3218,7 @@ fn paste_is_literal_at_the_character_cursor_and_rejects_partial_secrets() {
     );
 }
 
-#[test]
-fn tools_noop_preserves_missing_value_and_manual_edit_stays_available() {
+fn agent_tools_panel(values: Value) -> SettingsPanel {
     let mut schema = schema();
     let agent = fx::object(
         "agent",
@@ -3232,7 +3231,7 @@ fn tools_noop_preserves_missing_value_and_manual_edit_stays_available() {
     schema.groups = vec![fx::group("agents", "Agents", &["agents"])];
     let mut panel = SettingsPanel::new(
         &schema,
-        state_with(json!({"agents":[{}]}), vec![]),
+        state_with(json!({"agents":[values]}), vec![]),
         None,
         View::Tree,
     )
@@ -3240,9 +3239,19 @@ fn tools_noop_preserves_missing_value_and_manual_edit_stays_available() {
     goto(&mut panel, "agents[0]");
     press_code(&mut panel, KeyCode::Right);
     goto(&mut panel, "agents[0].tools");
-    press_code(&mut panel, KeyCode::Enter);
+    panel
+}
+
+fn load_tools(panel: &mut SettingsPanel, catalog: wing_api_client::models::ToolsListResponse) {
+    press_code(panel, KeyCode::Enter);
     let id = panel.tool_picker().unwrap().id;
-    panel.receive_tools(id, Some(fx::tool_catalog()));
+    panel.receive_tools(id, Some(catalog));
+}
+
+#[test]
+fn tools_noop_preserves_missing_value_and_manual_edit_stays_available() {
+    let mut panel = agent_tools_panel(json!({}));
+    load_tools(&mut panel, fx::tool_catalog());
     press_code(&mut panel, KeyCode::End);
     press(&mut panel, ch(' '));
     press(&mut panel, ch(' '));
@@ -3275,5 +3284,119 @@ fn tools_noop_preserves_missing_value_and_manual_edit_stays_available() {
             .doc
             .value(super::Root::Gateway, "agents[0].system_prompt"),
         Some(&json!("第一行\n第二行"))
+    );
+}
+
+#[test]
+fn builtin_spellings_share_one_choice_and_unchecking_removes_every_spelling() {
+    for names in [
+        json!(["default.Read"]),
+        json!(["default.Read", "Read"]),
+        json!(["Read", "default.Read"]),
+    ] {
+        let mut panel = agent_tools_panel(json!({"tools":names}));
+        load_tools(&mut panel, fx::tool_catalog());
+        let picker = panel.tool_picker().unwrap();
+        assert_eq!(picker.len(), fx::tool_catalog().tools.len());
+        assert_eq!(picker.selected_count(), 1);
+        assert_eq!(picker.choice(0).reference, "Read");
+        assert!(picker.choice(0).registered && picker.choice(0).selected);
+        press_code(&mut panel, KeyCode::Enter);
+        assert_eq!(
+            panel.doc.value(super::Root::Gateway, "agents[0].tools"),
+            Some(&names)
+        );
+        assert_eq!(press(&mut panel, ch('s')), SettingsAction::None);
+        load_tools(&mut panel, fx::tool_catalog());
+        press(&mut panel, ch(' '));
+        press_code(&mut panel, KeyCode::Enter);
+        let SettingsAction::Save { gateway, .. } = press(&mut panel, ch('s')) else {
+            panic!("expected save")
+        };
+        assert_eq!(gateway["agents"][0]["tools"], json!([]));
+        let mut reopened = agent_tools_panel(gateway["agents"][0].clone());
+        load_tools(&mut reopened, fx::tool_catalog());
+        assert_eq!(reopened.tool_picker().unwrap().selected_count(), 0);
+    }
+}
+
+#[test]
+fn tool_removal_keeps_remote_and_unknown_references_and_original_order() {
+    let mut panel = agent_tools_panel(
+        json!({"tools":["default.Bash", "default.Read", "lab.Read", "Read", "default.x.y", "x.y", "Bash", "custom", "custom"]}),
+    );
+    let mut catalog = fx::tool_catalog();
+    catalog.tools.push(wing_api_client::models::ToolInfo {
+        ref_field: "lab.Read".into(),
+        name: "Read".into(),
+        namespace: "lab".into(),
+        llm_name: "LabRead".into(),
+        description: String::new(),
+    });
+    load_tools(&mut panel, catalog);
+    assert_eq!(panel.tool_picker().unwrap().selected_count(), 6);
+    panel.insert_paste("Read");
+    assert_eq!(panel.tool_picker().unwrap().len(), 2);
+    press(&mut panel, ch(' '));
+    press_code(&mut panel, KeyCode::Enter);
+    let SettingsAction::Save { gateway, .. } = press(&mut panel, ch('s')) else {
+        panic!("expected save")
+    };
+    assert_eq!(
+        gateway["agents"][0]["tools"],
+        json!([
+            "default.Bash",
+            "lab.Read",
+            "default.x.y",
+            "x.y",
+            "Bash",
+            "custom",
+            "custom"
+        ])
+    );
+}
+
+#[test]
+fn unchanged_model_name_collisions_are_preserved_but_a_new_pair_must_be_resolved() {
+    let mut catalog = fx::tool_catalog();
+    for tool in &mut catalog.tools {
+        if tool.name == "Lookup" {
+            tool.llm_name = "Read".into();
+        }
+    }
+    let mut panel =
+        agent_tools_panel(json!({"tools":["default.Read", "lab.Lookup", "offline.Private"]}));
+    load_tools(&mut panel, catalog.clone());
+    panel.insert_paste("Glob");
+    press(&mut panel, ch(' '));
+    press_code(&mut panel, KeyCode::Enter);
+    assert!(panel.tool_picker().is_none());
+    assert_eq!(
+        panel.doc.value(super::Root::Gateway, "agents[0].tools"),
+        Some(&json!([
+            "default.Read",
+            "lab.Lookup",
+            "offline.Private",
+            "Glob"
+        ]))
+    );
+    let mut panel = agent_tools_panel(json!({"tools":[]}));
+    load_tools(&mut panel, catalog);
+    panel.insert_paste("Lookup");
+    press(&mut panel, ch(' '));
+    press_code(&mut panel, KeyCode::Down);
+    press(&mut panel, ch(' '));
+    press_code(&mut panel, KeyCode::Enter);
+    assert_eq!(
+        panel.tool_picker().unwrap().conflict,
+        Some(["lab.Lookup".into(), "desk.Lookup".into()])
+    );
+    assert_eq!(panel.dirty_count(), 0);
+    press(&mut panel, ch(' '));
+    assert!(panel.tool_picker().unwrap().conflict.is_none());
+    press_code(&mut panel, KeyCode::Enter);
+    assert_eq!(
+        panel.doc.value(super::Root::Gateway, "agents[0].tools"),
+        Some(&json!(["lab.Lookup"]))
     );
 }

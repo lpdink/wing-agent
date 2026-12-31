@@ -1846,3 +1846,130 @@ async fn remote_settings_paste_warns_without_editing_and_allows_retry() {
         assert!(app.input.is_empty());
     }
 }
+
+#[tokio::test]
+async fn osc_paste_keeps_the_original_settings_target_through_queue_and_close() {
+    use crate::tui::{ClipboardEvent, TermEvent, clipboard_protocol};
+    use crate::util::base64::encode;
+    use tokio::sync::mpsc;
+
+    async fn dispatch(app: &mut App, rx: &mut mpsc::Receiver<TermEvent>, started: bool) {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap();
+        let Some(TermEvent::Clipboard(event)) = event else {
+            panic!("expected clipboard event")
+        };
+        assert_eq!(matches!(event, ClipboardEvent::PasteStarted(_)), started);
+        app.handle_clipboard(event);
+    }
+
+    let (tx, seq) = mpsc::channel(32);
+    let (events, mut rx) = mpsc::channel(8);
+    clipboard_protocol::spawn_with(seq, events, |_| Ok(()));
+    let start = |n: u8| {
+        let pw = encode(&[n]);
+        for packet in [
+            format!("type=read:status=OK:pw={pw}"),
+            format!(
+                "type=read:status=DATA:mime=Lg==:pw={pw};{}",
+                encode(b"text/plain\n")
+            ),
+            format!("type=read:status=DONE:pw={pw}"),
+        ] {
+            tx.try_send(packet.into_bytes()).unwrap();
+        }
+    };
+    let finish = |n: u8, text: &str| {
+        let id = format!("wing-paste-{n}");
+        for packet in [
+            format!("type=read:status=OK:id={id}"),
+            format!(
+                "type=read:status=DATA:id={id}:mime=dGV4dC9wbGFpbg==;{}",
+                encode(text.as_bytes())
+            ),
+            format!("type=read:status=DONE:id={id}"),
+        ] {
+            tx.try_send(packet.into_bytes()).unwrap();
+        }
+    };
+    let mut app = app_with_settings_panel();
+    let mut terminal = test_terminal(100, 32);
+    goto(&mut app, "api_key");
+    press(&mut app, KeyCode::Enter);
+    start(1);
+    dispatch(&mut app, &mut rx, true).await;
+    finish(1, "mock-only");
+    dispatch(&mut app, &mut rx, false).await;
+    assert_eq!(
+        panel(&app).edit_state().unwrap().visible_buffer(),
+        "•••••••••"
+    );
+    draw(&mut app, &mut terminal);
+    assert!(!frame_text(terminal.backend().buffer()).contains("mock-only"));
+    press_event(&mut app, ctrl(KeyCode::Char('u')));
+
+    // 第二次读在途时第三、四次已排队。后续起读的时机不能决定目标。
+    for n in 2..=4 {
+        start(n);
+        dispatch(&mut app, &mut rx, true).await;
+    }
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('/'));
+    start(5);
+    dispatch(&mut app, &mut rx, true).await;
+    for n in 2..=3 {
+        finish(n, "late-example");
+        dispatch(&mut app, &mut rx, false).await;
+        assert_eq!(panel(&app).search_query(), Some(""));
+        draw(&mut app, &mut terminal);
+        assert!(!frame_text(terminal.backend().buffer()).contains("late-example"));
+    }
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    finish(4, "late-example");
+    dispatch(&mut app, &mut rx, false).await;
+    assert_eq!(panel(&app).edit_state().unwrap().buffer_len(), 0);
+    start(6);
+    dispatch(&mut app, &mut rx, true).await;
+    app.close_settings_panel(false);
+    start(7);
+    dispatch(&mut app, &mut rx, true).await;
+    for n in 5..=6 {
+        finish(n, "late-example");
+        dispatch(&mut app, &mut rx, false).await;
+        assert!(app.input.is_empty());
+    }
+    draw(&mut app, &mut terminal);
+    assert!(!frame_text(terminal.backend().buffer()).contains("late-example"));
+    finish(7, "draft");
+    dispatch(&mut app, &mut rx, false).await;
+    assert_eq!(app.input.text(), "draft");
+}
+
+#[test]
+fn osc_paste_cannot_cross_into_settings_or_escape_an_idle_panel() {
+    use crate::tui::{ClipboardEvent, ClipboardPayload, clipboard_protocol::PasteTarget};
+    let mut app = test_app();
+    let outside = PasteTarget::default();
+    app.handle_clipboard(ClipboardEvent::PasteStarted(outside.clone()));
+    app.inject_settings_panel(
+        &gateway_schema(),
+        gateway_state(sample_values(), "fp"),
+        None,
+    );
+    let idle = PasteTarget::default();
+    app.handle_clipboard(ClipboardEvent::PasteStarted(idle.clone()));
+    press(&mut app, KeyCode::Char('/'));
+    let deliver = |app: &mut App, target| {
+        app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
+            "stale".into(),
+            target,
+        )))
+    };
+    deliver(&mut app, outside);
+    assert_eq!(panel(&app).search_query(), Some(""));
+    app.close_settings_panel(false);
+    deliver(&mut app, idle);
+    assert!(app.input.is_empty());
+}

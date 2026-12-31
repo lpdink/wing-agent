@@ -9,6 +9,14 @@ use wing_api_client::models::{ApplyScope, SettingKind, ToolsListResponse};
 
 use super::{Root, Row, RowAction, SettingsAction, SettingsPanel, wrap_index};
 
+// 与 gateway/internal/tools/selection.go 的 CanonicalRef 同步，仅合并内置命名空间。
+fn canonical_ref(reference: &str) -> &str {
+    reference
+        .strip_prefix("default.")
+        .filter(|name| !name.contains('.'))
+        .unwrap_or(reference)
+}
+
 pub(crate) struct ToolChoice {
     pub reference: String,
     pub registered: bool,
@@ -36,6 +44,7 @@ pub(crate) struct ToolPicker {
     pub query: String,
     pub cursor: usize,
     pub status: Option<&'static str>,
+    pub conflict: Option<[String; 2]>,
     existing: usize,
     choices: Vec<ToolChoice>,
     matches: Vec<usize>,
@@ -47,7 +56,7 @@ impl ToolPicker {
         let choices: Vec<_> = current
             .iter()
             .filter_map(Value::as_str)
-            .filter(|name| seen.insert(*name))
+            .filter(|name| seen.insert(canonical_ref(name)))
             .map(|name| ToolChoice::new(name.to_owned(), true))
             .collect();
         Self {
@@ -57,6 +66,7 @@ impl ToolPicker {
             query: String::new(),
             cursor: 0,
             existing: choices.len(),
+            conflict: None,
             status: Some("正在加载工具目录…"),
             matches: (0..choices.len()).collect(),
             choices,
@@ -73,14 +83,18 @@ impl ToolPicker {
             .choices
             .iter()
             .enumerate()
-            .map(|(i, choice)| (choice.reference.clone(), i))
+            .map(|(i, choice)| (canonical_ref(&choice.reference).to_owned(), i))
             .collect();
         for tool in response.tools {
-            let index = *indices.entry(tool.ref_field.clone()).or_insert_with(|| {
-                self.choices.push(ToolChoice::new(tool.ref_field, false));
-                self.choices.len() - 1
-            });
+            let index = *indices
+                .entry(canonical_ref(&tool.ref_field).to_owned())
+                .or_insert_with(|| {
+                    self.choices
+                        .push(ToolChoice::new(tool.ref_field.clone(), false));
+                    self.choices.len() - 1
+                });
             let choice = &mut self.choices[index];
+            choice.reference = tool.ref_field;
             choice.registered = true;
             choice.alias = tool.llm_name;
             choice.description = tool
@@ -97,6 +111,21 @@ impl ToolPicker {
         if let Some(index) = active.and_then(|i| self.matches.iter().position(|&m| m == i)) {
             self.cursor = index;
         }
+    }
+
+    // 既有引用排在新增候选之前。只有后出现的引用属于新增时，才是本次选择引入的冲突。
+    fn new_conflict(&self) -> Option<[String; 2]> {
+        let mut names = HashMap::new();
+        for (index, choice) in self.choices.iter().enumerate() {
+            if choice.selected
+                && choice.registered
+                && let Some(previous) = names.insert(&choice.alias, &choice.reference)
+                && index >= self.existing
+            {
+                return Some([previous.clone(), choice.reference.clone()]);
+            }
+        }
+        None
     }
 
     pub fn selected_count(&self) -> usize {
@@ -145,6 +174,7 @@ impl ToolPicker {
             KeyCode::Char(' ') => {
                 if let Some(&index) = self.matches.get(self.cursor) {
                     self.choices[index].selected ^= true;
+                    self.conflict = None;
                 }
             }
             KeyCode::Char('/') if self.query.is_empty() => {}
@@ -232,18 +262,25 @@ impl SettingsPanel {
         match key.code {
             KeyCode::Esc => SettingsAction::None,
             KeyCode::Enter => {
+                if let Some(conflict) = picker.new_conflict() {
+                    picker.conflict = Some(conflict);
+                    self.tools = Some(picker);
+                    return SettingsAction::None;
+                }
                 let path = picker.path;
                 let original = self.tools_at(&path);
                 let removed: HashSet<_> = picker.choices[..picker.existing]
                     .iter()
                     .filter(|c| !c.selected)
-                    .map(|c| c.reference.as_str())
+                    .map(|c| canonical_ref(&c.reference))
                     .collect();
                 // 保留原顺序、重复项和非字符串原件。同步重排后端问题及已有脏路径的下标。
                 let mut values = Vec::new();
                 let mut positions = Vec::new();
                 for item in original {
-                    let keep = item.as_str().is_none_or(|name| !removed.contains(name));
+                    let keep = item
+                        .as_str()
+                        .is_none_or(|name| !removed.contains(canonical_ref(name)));
                     positions.push(keep.then_some(values.len()));
                     if keep {
                         values.push(item.clone());
