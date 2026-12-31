@@ -138,14 +138,16 @@ type Retry struct {
 
 // Min executes model calls against one immutable upstream configuration.
 type Min struct {
-	config        Config
-	explicitCache bool
-	extra         map[string]json.RawMessage
-	endpoint      string
-	headers       http.Header
-	client        *http.Client
-	lifetime      context.Context
-	close         context.CancelCauseFunc
+	config            Config
+	addCacheControl   bool
+	addPromptCacheKey bool
+	replayReasoning   bool
+	extra             map[string]json.RawMessage
+	endpoint          string
+	headers           http.Header
+	client            *http.Client
+	lifetime          context.Context
+	close             context.CancelCauseFunc
 }
 
 // ConfigError carries a bounded diagnostic alongside the original client error.
@@ -219,6 +221,8 @@ func New(config Config) (*Min, error) {
 		}
 	}
 	explicitCache := config.ExplicitCacheMode == nil || *config.ExplicitCacheMode
+	addCacheControl, addPromptCacheKey := explicitCache, explicitCache
+	replayReasoning := true
 	config.ExtraBody = nil
 	config.ExplicitCacheMode = nil
 	headers := make(http.Header)
@@ -233,9 +237,22 @@ func New(config Config) (*Min, error) {
 			return invalid("invalid_user_agent", err)
 		}
 		headers.Set("Authorization", "Bearer "+config.APIKey)
-		for _, name := range []string{"enable_thinking", "preserve_thinking"} {
-			if _, exists := extra[name]; !exists {
-				extra[name] = json.RawMessage(`true`)
+		// The official Chat Completions APIs accept different cache and
+		// reasoning fields. Leave explicit extra_body entries intact.
+		switch strings.ToLower(endpoint.Hostname()) {
+		case "api.openai.com":
+			_, hasKey := extra["prompt_cache_key"]
+			addPromptCacheKey = explicitCache && !hasKey
+			addCacheControl = false
+			replayReasoning = false
+		case "api.deepseek.com":
+			addCacheControl = false
+			addPromptCacheKey = false
+		default:
+			for _, name := range []string{"enable_thinking", "preserve_thinking"} {
+				if _, exists := extra[name]; !exists {
+					extra[name] = json.RawMessage(`true`)
+				}
 			}
 		}
 	}
@@ -259,13 +276,17 @@ func New(config Config) (*Min, error) {
 		},
 	}
 	lifetime, closeClient := context.WithCancelCause(context.Background())
-	return &Min{config: config, explicitCache: explicitCache, extra: extra, endpoint: endpoint, headers: headers, client: client, lifetime: lifetime, close: closeClient}, nil
+	return &Min{
+		config: config, extra: extra, endpoint: endpoint.String(), headers: headers,
+		addCacheControl: addCacheControl, addPromptCacheKey: addPromptCacheKey, replayReasoning: replayReasoning,
+		client: client, lifetime: lifetime, close: closeClient,
+	}, nil
 }
 
-func modelEndpoint(base string, protocol Protocol) (string, error) {
+func modelEndpoint(base string, protocol Protocol) (*url.URL, error) {
 	u, err := url.Parse(base)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", fmt.Errorf("provider base URL must be an HTTP or HTTPS URL")
+		return nil, fmt.Errorf("provider base URL must be an HTTP or HTTPS URL")
 	}
 	path := "/chat/completions"
 	if protocol == Anthropic {
@@ -275,7 +296,7 @@ func modelEndpoint(base string, protocol Protocol) (string, error) {
 	escaped := strings.TrimRight(u.EscapedPath(), "/") + path
 	u.Path, _ = url.PathUnescape(escaped)
 	u.RawPath = escaped
-	return u.String(), nil
+	return u, nil
 }
 
 // Close cancels active requests and releases idle upstream connections.
