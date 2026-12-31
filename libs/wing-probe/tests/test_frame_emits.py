@@ -442,6 +442,18 @@ async def test_disconnected_client_releases_held_request(monkeypatch) -> None:
             assert len(provider.emits_for(0)) == 1
 
 
+@pytest.mark.asyncio
+async def test_disconnect_during_delayed_frame_preserves_only_sent_prefix() -> None:
+    async with running_provider() as provider:
+        provider.register(MODEL, Script(Turn.of(text="late", first_delay=20)))
+        lines = await sse_payload_lines(provider, close_after=1)
+        assert json.loads(lines[0])["choices"][0]["delta"]["role"] == "assistant"
+        # 真实连接已经断开，收尾应在首帧延迟结束前完成。
+        await asyncio.wait_for(provider.stop(), timeout=5)
+        assert provider.requests.count(MODEL) == 1
+        assert [emit.kind for emit in provider.frame_emits] == ["meta"]
+
+
 # ── 空表、越界与账本生命周期 ────────────────────────────────
 
 

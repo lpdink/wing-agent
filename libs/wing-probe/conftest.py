@@ -139,6 +139,31 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
 # xdist 的钩子**只在 xdist 可导入时**定义：conftest 里的未知钩子名是
 # INTERNALERROR（不是警告），没装 xdist 的环境不该因为这段可选集成整体跑不起来。
 if importlib.util.find_spec("xdist") is not None:
+    from xdist.scheduler import LoadFileScheduling
+    from xdist.workermanage import WorkerController
+
+    class ProbeFileScheduling(LoadFileScheduling):
+        def _assign_work_unit(self, node: WorkerController) -> None:
+            # xdist 按用例数降序排队，剩两例时就预派下个文件。优先启动真实超时、索引扫描和
+            # 201 轮账本，避免长文件串在同一 worker。另两个单例要等后台任务，也提前启动。
+            for path in (
+                "scenarios/test_memory_dream.py",
+                "scenarios/test_memory_trace.py",
+                "scenarios/test_cache_ledger.py",
+                "scenarios/test_gateway_memory_trace_root.py",
+                "scenarios/test_db_reclaim.py",
+            ):
+                if path in self.workqueue:
+                    self.workqueue.move_to_end(path, last=False)
+                    break
+            super()._assign_work_unit(node)
+
+    def pytest_xdist_make_scheduler(
+        config: pytest.Config, log: Any
+    ) -> LoadFileScheduling | None:
+        if config.option.dist == "loadfile" and config.option.loadscopereorder:
+            return ProbeFileScheduling(config, log)
+        return None
 
     def pytest_testnodedown(node: Any, error: Any) -> None:
         """controller 收尾：合并各 worker 交回的 artifacts 台账。"""

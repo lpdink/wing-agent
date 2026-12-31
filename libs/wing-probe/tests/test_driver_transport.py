@@ -16,12 +16,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import ssl
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
+import httpx
 import pytest
 import pytest_asyncio
 from aiohttp import web
+from wing_sdk.http_client import GatewayClient
 
 from wing_probe.driver import (
     CHUNK_TYPE,
@@ -465,6 +468,32 @@ async def test_attach_refreshes_response_without_losing_events(tmp_path: Path) -
 def test_chunk_type_constant_matches_gateway() -> None:
     """信封 type 常量的线上值（防止与网关/文档漂移）。"""
     assert CHUNK_TYPE == "_chunk"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [None, "", "probe-token"])
+async def test_driver_client_matches_sdk_and_is_isolated(
+    key: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = "http://127.0.0.1:1///"
+    async with GatewayClient(url, key) as sdk:
+        expected_headers = sdk._client.headers
+        expected_url = sdk.gateway_url
+
+    def unexpected_load(*args, **kwargs):
+        pytest.fail("constructing another driver reloaded the CA bundle")
+
+    monkeypatch.setattr(ssl, "create_default_context", unexpected_load)
+    async with DriverHttp(url, key, timeout=7) as first:
+        assert first.gateway_url == expected_url
+        assert first._client.headers == expected_headers
+        assert first._client.timeout == httpx.Timeout(7)
+        assert not first._client.trust_env
+        first._client.cookies.set("test", "private")
+        async with DriverHttp(url) as second:
+            assert "test" not in second._client.cookies
+            assert "Authorization" not in second._client.headers
+        assert second._client.is_closed and not first._client.is_closed
 
 
 @pytest.mark.asyncio

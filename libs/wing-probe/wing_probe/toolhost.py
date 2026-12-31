@@ -40,6 +40,7 @@ from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
+from wing_probe._http import local_client
 from wing_probe.driver import DEFAULT_MAX_SIZE, ws_url
 
 #: 出站/入站帧类型（与 ``gateway/protocol/system.py`` 的 ToolCallRequest / ToolCallResult 对齐）。
@@ -335,10 +336,8 @@ class ToolHost:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         body = {"tools": [tool.to_wire() for tool in self._tools.values()]}
-        async with httpx.AsyncClient(
-            base_url=self.gateway_url,
-            timeout=httpx.Timeout(self._http_timeout),
-            trust_env=False,
+        async with local_client(
+            base_url=self.gateway_url, timeout=self._http_timeout
         ) as client:
             try:
                 response = await client.post(REGISTER_PATH, json=body, headers=headers)

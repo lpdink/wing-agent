@@ -19,6 +19,10 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from wing_probe.guard import PKG_ROOT
 
@@ -82,3 +86,37 @@ def test_rootdir_is_pinned_to_the_args_level() -> None:
     ini = PKG_ROOT / "pyproject.toml"
     assert ini.is_file(), f"{ini} 是 rootdir 的锚点（[tool.pytest.ini_options]）"
     assert "[tool.pytest.ini_options]" in ini.read_text(encoding="utf-8")
+
+
+def test_loadfile_starts_long_files_first_and_keeps_each_file_together() -> None:
+    pytest.importorskip("xdist")
+    from conftest import pytest_xdist_make_scheduler
+
+    options = SimpleNamespace(dist="loadfile", loadscopereorder=True)
+    config = Mock(option=options, getvalue=Mock(return_value=["5*popen"]))
+    scheduler = pytest_xdist_make_scheduler(config, None)
+    assert scheduler is not None
+    ids = [
+        "scenarios/test_many.py::test_a",
+        "scenarios/test_many.py::test_b",
+        "scenarios/test_many.py::test_c",
+        "scenarios/test_db_reclaim.py::test_reclaim",
+        "scenarios/test_gateway_memory_trace_root.py::test_restart",
+        "scenarios/test_cache_ledger.py::test_long",
+        "scenarios/test_memory_trace.py::test_trace",
+        "scenarios/test_memory_dream.py::test_cancelled",
+        "scenarios/test_memory_dream.py::test_timeout",
+    ]
+    workers = [Mock(shutting_down=False) for _ in range(5)]
+    for worker in workers:
+        scheduler.add_node(worker)
+        scheduler.add_node_collection(worker, ids)
+    scheduler.schedule()
+    batches = [
+        [call.args[0] for call in worker.send_runtest_some.call_args_list]
+        for worker in workers
+    ]
+    assert [batch[0] for batch in batches] == [[7, 8], [6], [5], [4], [3]]
+    assert [extra for batch in batches for extra in batch[1:]] == [[0, 1, 2]]
+    options.loadscopereorder = False
+    assert pytest_xdist_make_scheduler(config, None) is None
