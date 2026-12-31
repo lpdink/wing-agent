@@ -771,6 +771,15 @@ mod tests {
 
     /// 终端发来的 unsolicited paste event（OK + listing + DONE）。
     fn event_triplet(pw: &str, mimes: &[&str], at_ms: u64, s: &mut Session) -> Vec<Effect> {
+        event_triplet_with_target(pw, mimes, at_ms, s).1
+    }
+
+    fn event_triplet_with_target(
+        pw: &str,
+        mimes: &[&str],
+        at_ms: u64,
+        s: &mut Session,
+    ) -> (PasteTarget, Vec<Effect>) {
         let started = s.on_sequence(
             &packet(
                 &format!("type=read:status=OK:pw={}", b64_encode(pw.as_bytes())),
@@ -778,7 +787,9 @@ mod tests {
             ),
             at(at_ms),
         );
-        assert!(matches!(started.as_slice(), [Effect::PasteStarted(_)]));
+        let [Effect::PasteStarted(target)] = started.as_slice() else {
+            panic!("expected one paste start, got {started:?}");
+        };
         let mut effects = Vec::new();
         let listing = if mimes.is_empty() {
             String::new()
@@ -803,7 +814,19 @@ mod tests {
             ),
             at(at_ms + 2),
         ));
-        effects
+        (target.clone(), effects)
+    }
+
+    #[track_caller]
+    fn assert_text_delivery(effect: &Effect, expected: &str, started: &PasteTarget) {
+        let Effect::Deliver(ClipboardPayload::Text(text, target)) = effect else {
+            panic!("expected text delivery, got {effect:?}");
+        };
+        assert_eq!(text, expected);
+        assert!(
+            Arc::ptr_eq(target, started),
+            "wrong paste target for {expected:?}"
+        );
     }
 
     fn response(meta: &str, payload: Option<&[u8]>) -> Vec<u8> {
@@ -969,7 +992,7 @@ mod tests {
             " text/plain ",
         ] {
             let mut s = Session::new();
-            event_triplet("otp", &["text/plain"], 0, &mut s);
+            let (target, _) = event_triplet_with_target("otp", &["text/plain"], 0, &mut s);
             assert!(
                 s.on_sequence(
                     &response(
@@ -984,17 +1007,12 @@ mod tests {
                 .is_empty(),
                 "{echo:?}"
             );
-            assert_eq!(
-                s.on_sequence(
-                    &response("type=read:status=DONE:id=wing-paste-1", None),
-                    at(2)
-                ),
-                vec![Effect::Deliver(ClipboardPayload::Text(
-                    "hello".into(),
-                    PasteTarget::default()
-                ))],
-                "{echo:?}: 等价的回显必须归属到这次读"
+            let effects = s.on_sequence(
+                &response("type=read:status=DONE:id=wing-paste-1", None),
+                at(2),
             );
+            assert_eq!(effects.len(), 1, "{echo:?}: {effects:?}");
+            assert_text_delivery(&effects[0], "hello", &target);
         }
     }
 
@@ -1183,7 +1201,7 @@ mod tests {
     #[test]
     fn text_read_delivers_text() {
         let mut s = Session::new();
-        event_triplet("otp", &["text/plain"], 0, &mut s);
+        let (target, _) = event_triplet_with_target("otp", &["text/plain"], 0, &mut s);
         assert!(
             s.on_sequence(
                 &response("type=read:status=OK:id=wing-paste-1", None),
@@ -1205,13 +1223,8 @@ mod tests {
             &response("type=read:status=DONE:id=wing-paste-1", None),
             at(12),
         );
-        assert_eq!(
-            effects,
-            vec![Effect::Deliver(ClipboardPayload::Text(
-                "hello 世界".into(),
-                PasteTarget::default()
-            ))]
-        );
+        assert_eq!(effects.len(), 1, "{effects:?}");
+        assert_text_delivery(&effects[0], "hello 世界", &target);
         assert!(s.deadline().is_none(), "读完了 = 不需要唤醒");
     }
 
@@ -1393,9 +1406,10 @@ mod tests {
     #[test]
     fn second_paste_event_is_queued_and_served_after_the_first() {
         let mut s = Session::new();
-        event_triplet("one", &["text/plain"], 0, &mut s);
+        let (first, _) = event_triplet_with_target("one", &["text/plain"], 0, &mut s);
         // 第一条还在读，第二条 event 到达：不丢，排队。
-        let effects = event_triplet("two", &["text/plain"], 1, &mut s);
+        let (second, effects) = event_triplet_with_target("two", &["text/plain"], 1, &mut s);
+        assert!(!Arc::ptr_eq(&first, &second));
         assert!(effects.is_empty(), "排队 = 先不发请求");
         // 第一条读完：第二条的请求立刻发出。
         s.on_sequence(
@@ -1419,13 +1433,7 @@ mod tests {
             2,
             "先交付第一条，再发第二条请求：{effects:?}"
         );
-        assert_eq!(
-            effects[0],
-            Effect::Deliver(ClipboardPayload::Text(
-                "first".into(),
-                PasteTarget::default()
-            ))
-        );
+        assert_text_delivery(&effects[0], "first", &first);
         match &effects[1] {
             Effect::Send(bytes) => {
                 let text = String::from_utf8(bytes.clone()).unwrap();
@@ -1490,11 +1498,10 @@ mod tests {
 
         for (label, kill, expected) in kills {
             let mut s = Session::new();
-            event_triplet("one", &["text/plain"], 0, &mut s);
-            assert!(
-                event_triplet("two", &["text/plain"], 1, &mut s).is_empty(),
-                "{label}: 第二个事件先排队"
-            );
+            let (first, _) = event_triplet_with_target("one", &["text/plain"], 0, &mut s);
+            let (second, queued) = event_triplet_with_target("two", &["text/plain"], 1, &mut s);
+            assert!(!Arc::ptr_eq(&first, &second));
+            assert!(queued.is_empty(), "{label}: 第二个事件先排队");
 
             let effects = kill(&mut s);
 
@@ -1538,14 +1545,7 @@ mod tests {
                 at(13),
             );
             assert_eq!(effects.len(), 2, "{label}: {effects:?}");
-            assert_eq!(
-                effects[0],
-                Effect::Deliver(ClipboardPayload::Text(
-                    "second".into(),
-                    PasteTarget::default()
-                )),
-                "{label}: 先交付第二个事件"
-            );
+            assert_text_delivery(&effects[0], "second", &second);
             let Effect::Send(bytes) = &effects[1] else {
                 panic!("{label}: 期望第三次的 read 请求，得到 {:?}", effects[1]);
             };
