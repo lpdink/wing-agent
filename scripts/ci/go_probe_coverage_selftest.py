@@ -12,6 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -231,6 +232,39 @@ def standalone_project(tree: Path) -> None:
     (tree / "gateway/go.mod").write_text(
         f"module {GATEWAY_PACKAGE.rsplit('/cmd/', 1)[0]}\n\ngo 1.26.0\n"
     )
+
+
+@pytest.mark.parametrize(
+    "error", [KeyError("Dir"), subprocess.CalledProcessError(2, ["go", "list"])]
+)
+def test_side_preserves_measurement_errors(tmp_path: Path, error: Exception) -> None:
+    repo = git_fixture(tmp_path / "repo")
+    (repo / "gateway").mkdir()
+    standalone_project(repo)
+    sha = commit(repo, "probe")
+    work = tmp_path / "ab"
+    output = work / "evidence/head/side.json"
+    args = [
+        "--side",
+        "head",
+        "--head-ref",
+        sha,
+        "--base-ref",
+        sha,
+        "--head-worktree",
+        str(repo),
+        "--workdir",
+        str(work),
+        "--out-json",
+        str(output),
+    ]
+    with patch.object(ab, "measure", side_effect=error):
+        assert ab.main(args) == 1
+    data = json.loads(output.read_text())
+    assert data["head_sha"] == data["target_sha"] == sha
+    assert data["errors"] == [f"{type(error).__name__}: {error}"]
+    side, counts = ab.read_side(repo, output.parent, sha, data)
+    assert not counts and data["errors"][0] in side["error"]
 
 
 def test_go_ab_uses_pinned_git_history_and_renders_all_buckets(

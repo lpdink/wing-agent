@@ -477,6 +477,8 @@ async def test_driver_client_matches_sdk_and_is_isolated(
 ) -> None:
     url = "http://127.0.0.1:1///"
     async with GatewayClient(url, key) as sdk:
+        expected_attrs = set(vars(sdk))
+        expected_base_url = sdk._client.base_url
         expected_headers = sdk._client.headers
         expected_url = sdk.gateway_url
 
@@ -485,7 +487,9 @@ async def test_driver_client_matches_sdk_and_is_isolated(
 
     monkeypatch.setattr(ssl, "create_default_context", unexpected_load)
     async with DriverHttp(url, key, timeout=7) as first:
+        assert expected_attrs <= vars(first).keys()
         assert first.gateway_url == expected_url
+        assert first._client.base_url == expected_base_url
         assert first._client.headers == expected_headers
         assert first._client.timeout == httpx.Timeout(7)
         assert not first._client.trust_env

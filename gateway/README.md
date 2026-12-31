@@ -158,6 +158,8 @@ make test-probe-cov
 
 [主 CI](../.github/workflows/ci.yml) 在 `develop`、`develop-v2` 的 push 和 PR 上运行四项检查。Python Check 验 SDK 和工程工具，Probe Check 严格跑全量场景。Rust Check 汇总并行的两路任务（静态检查与 doctests、插桩测试），Go Check 汇总三路（静态检查、race、单测覆盖率）。两项门禁各自要求所有任务检出同一提交且全部通过，失败时仍转交已有覆盖率报告。PR 的 `edited` 事件仅在更换目标分支时重跑。只改标题或正文不会重跑或取消检查。[标题校验](../.github/workflows/pr-title.yml)独立运行。
 
+在仓库的 **Actions → Caches** 查看总占用和各缓存键的大小，在作业日志中核对缓存恢复是否命中。接近仓库容量上限时，优先保留 Probe Check 与 Probe Coverage 共享的 Go 构建缓存（`probe-go-*`）和 Rust CLI 缓存（`probe-cli`）。
+
 主 CI 测 PR 事件的合并提交，增量基准 `PATCH_BASE` 用事件目标 SHA，本地默认 `origin/develop`。Go 单测总量对比用目标与 PR head 的 merge-base。基线运行需要完整源码树，包括跨目录 fixture。只有整树无变化或单改本页且模块根包没有嵌入它的可能时才可复用总量。
 
 在 Linux 提交改动后，以相同工具链、架构、CGO 和构建标记复测。Rust 插桩需 `cargo-llvm-cov` 和 `llvm-tools-preview`。

@@ -194,10 +194,13 @@ def probe_env(directory: Path) -> dict[str, str]:
 
 
 def selftest() -> int:
+    from typing import cast
     from unittest import TestCase
     from unittest.mock import Mock, patch
 
-    from go_probe_execution import pytest_collection_modifyitems
+    from pytest import Item
+
+    from go_probe_execution import SLOW_FILES, pytest_collection_modifyitems
 
     check = TestCase()
     loadfile = ["--dist", "loadfile", "-n", "8"]
@@ -211,12 +214,15 @@ def selftest() -> int:
     ):
         check.assertFalse(parallel_loadfile(args))
 
+    for scenario in SLOW_FILES:
+        check.assertTrue((ROOT / "libs/wing-probe" / scenario).is_file(), scenario)
+
     early = Mock(nodeid="scenarios/test_a.py::test_a")
     trace = Mock(nodeid="scenarios/test_memory_trace.py::test_a")
     dream = Mock(nodeid="scenarios/test_memory_dream.py::test_b[timeout]")
     last = Mock(nodeid="scenarios/test_memory_dream.py::test_a")
     late = Mock(nodeid="tests/test_memory_dream.py::test_a")
-    items = [early, trace, dream, last, late]
+    items = cast(list[Item], [early, trace, dream, last, late])
     with patch.dict(os.environ, WING_PROBE_SLOW_FIRST="0"):
         pytest_collection_modifyitems(items)
         check.assertEqual(items, [early, trace, dream, last, late])

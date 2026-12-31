@@ -304,8 +304,15 @@ def collect_side(
             result[side], _ = measure(tree, evidence / side, sha)
             if error := result[side].get("error"):
                 result["errors"].append(error)
-    except (OSError, ValueError) as error:
-        result["errors"].append(str(error))
+    except (
+        OSError,
+        ValueError,
+        LookupError,
+        TypeError,
+        AttributeError,
+        subprocess.SubprocessError,
+    ) as error:
+        result["errors"].append(f"{type(error).__name__}: {error}")
     return result
 
 
