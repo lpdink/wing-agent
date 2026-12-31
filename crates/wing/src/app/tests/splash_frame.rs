@@ -66,7 +66,7 @@ fn first_ink(rows: &[String]) -> usize {
 }
 
 /// 分节线：(行号, 长度)。名牌右列从 `column` 起整段都是 `─` 的那一行 —— 同一行
-/// 左边是海鸥的墨迹，所以不能按整行判。
+/// 左边是幼燕的墨迹，所以不能按整行判。
 fn rule(rows: &[String], column: usize) -> (usize, usize) {
     rows.iter()
         .enumerate()
@@ -130,11 +130,11 @@ fn the_splash_block_sits_at_the_optical_centre_at_120x40() {
         rows[0]
     );
 
-    // 牌子整块：状态栏 1 行 + 上方空气 10 行，海鸥盒的第一格墨迹落在第 11 行
+    // 牌子整块：状态栏 1 行 + 上方空气 10 行，幼燕盒的第一格墨迹落在第 11 行
     // （盒顶那一行是透明像素行）。这个数字是 `splash_pad` 的 45% 光学中心。
     assert_eq!(first_ink(&rows), 11, "开屏的空气量变了");
 
-    // 名牌右列：身份 / 分节线 / 键位 / tip / 入口，全部从第 57 列起（居中位移 17 + 海鸥盒 40）。
+    // 名牌右列：身份 / 分节线 / 键位 / tip / 入口，全部从第 57 列起（居中位移 17 + 幼燕盒 40）。
     // 块宽 86 = 40 + 46（2x 大字）。空气在块内：词标末行与身份行之间一格空、身份行与分节线之间一格空，
     // 线下面紧贴键位。块高没变（盒子 13 + 尾部一格）—— 多出来的那一行是合并身份行省下的。
     assert!(
@@ -260,12 +260,12 @@ fn the_splash_block_sits_at_the_optical_centre_at_80x24() {
 
 #[test]
 fn the_narrow_ladder_keeps_the_block_centred() {
-    // 40 列：掉到 Compact（撤海鸥、1x 大字 + 名牌），块宽 38、居中位移 1。
+    // 40 列：掉到 Compact（撤幼燕、1x 大字 + 名牌），块宽 38、居中位移 1。
     let rows = frame(ColorPreset::Dark, 40, 20).rows();
     assert_eq!(rows.len(), 20);
-    // Compact 档没有海鸥盒可以吃那一行（盒子只在 Full 档），名牌多出来的那一格空
+    // Compact 档没有幼燕盒可以吃那一行（盒子只在 Full 档），名牌多出来的那一格空
     // 让 header 高了一行 → `splash_pad` 的余量少一行，整块上移一行；输入卡不动。
-    assert_eq!(first_ink(&rows), 2, "海鸥撤了，1x 大字从第 2 行起");
+    assert_eq!(first_ink(&rows), 2, "幼燕撤了，1x 大字从第 2 行起");
     assert!(rows[5].is_empty(), "词标与身份行之间一格空气");
     let identity = tail(&rows[6], 1);
     assert!(identity.starts_with("wing · "), "身份行：{identity:?}");
@@ -332,7 +332,7 @@ fn the_two_appearances_share_the_geometry_and_change_the_ink() {
         assert_eq!(light.palette().appearance, Appearance::Light);
         assert_ne!(dark.ansi(), light.ansi(), "两套 palette 得真的画出来");
 
-        // 海鸥的羽色是两套 palette 里最诚实的那条线索（白底上羽白等于透明，
+        // 幼燕的羽色是两套 palette 里最诚实的那条线索（白底上羽白等于透明，
         // 所以 light 换一档浅蓝灰）：帧里必须找得到各自那一档。
         for (name, frame, appearance) in [
             ("dark", &dark, Appearance::Dark),
@@ -343,7 +343,7 @@ fn the_two_appearances_share_the_geometry_and_change_the_ink() {
             let feather = Color::Rgb(feather.0, feather.1, feather.2);
             assert!(
                 frame.colors().contains(&feather),
-                "{width}x{height} {name}：海鸥的羽色 {feather:?} 没画出来"
+                "{width}x{height} {name}：幼燕的羽色 {feather:?} 没画出来"
             );
         }
     }

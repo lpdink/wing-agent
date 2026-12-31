@@ -5,8 +5,7 @@
 //! （上下各拿一个颜色，格子内部的色彩过渡因此是半格粒度）。只画半格的格子
 //! **只设前景** —— 给 `▄` 配背景会把本该透明的上半整格填成对面那半的颜色。
 //!
-//! 调色板是**固定品牌色**（白羽 / 石板灰 / 深藏青描边 / 琥珀喙），不跟主题走 ——
-//! 海鸥之所以是海鸥，靠的就是这身颜色；`A` 随主题 accent，羽色按明暗档选择。
+//! 深底提亮描边和尾羽，浅底用墨色勾边。翼斑 `A` 跟随主题 accent。
 
 use ratatui::style::Color;
 use ratatui::style::Style;
@@ -22,25 +21,24 @@ pub use crate::ui::shimmer::Rgb;
 /// 未知字母返回 `None`：帧数据写错时画成透明，比 panic 或画成黑块体面；
 /// 帧数据的字母表由单测钉死（见 `mod.rs` 的 `art_letters_are_in_palette`）。
 pub fn brand(letter: char, accent: Rgb, appearance: Appearance) -> Option<Rgb> {
-    // A dark backdrop lets the bird stay white; on white that same fill is
-    // invisible, so the light palette moves the body one step down (the
-    // outline, beak and eye stay put — that is what keeps it the same bird).
     let light = appearance == Appearance::Light;
     Some(match letter {
         '.' => return None,
-        'O' => (27, 35, 56),             // 描边：深藏青，不是纯黑
-        'W' if light => (201, 211, 226), // 羽白 → 浅蓝灰（白底上留得住轮廓）
-        'W' => (247, 249, 252),          // 羽白
-        'G' if light => (170, 183, 201), // 浅灰（mantle / 折翼）
-        'G' => (201, 210, 224),
-        'S' if light => (127, 142, 168), // 石板灰（翼下缘 / 尾下）
-        'S' => (142, 155, 176),
-        'D' if light => (74, 88, 120), // 深石板（翼尖 / 尾尖）
-        'D' => (58, 71, 99),
-        'B' => (245, 169, 60),  // 喙 / 脚：琥珀
-        'M' => (199, 126, 34),  // 琥珀暗面
-        'E' => (20, 28, 51),    // 眼
-        'H' => (255, 255, 255), // 眼神光
+        'O' if light => (20, 23, 25),
+        'O' => (129, 151, 174),
+        'D' if light => (34, 42, 54),
+        'D' => (39, 53, 77),
+        'S' if light => (56, 75, 102),
+        'S' => (71, 95, 124),
+        'G' if light => (138, 165, 195),
+        'G' => (173, 200, 224),
+        'W' if light => (201, 211, 226),
+        'W' => (247, 249, 252),
+        'E' => (20, 23, 25),
+        'H' => (255, 240, 205),
+        'B' => (245, 169, 60),
+        'R' => (255, 81, 38),
+        'M' => (186, 53, 36),
         'A' => accent,
         _ => return None,
     })
@@ -48,7 +46,7 @@ pub fn brand(letter: char, accent: Rgb, appearance: Appearance) -> Option<Rgb> {
 
 /// 一帧字母网格 → 终端行，带补行：
 ///
-/// * `pad_top`：顶部补这么多**终端行**的透明（飞行姿态比站姿矮，居中靠它）；
+/// * `pad_top`：顶部补这么多**终端行**的透明，用于垂直居中；
 /// * `term_rows`：总终端行数（不足在底部补透明）—— 两个姿态对齐到同一高度，
 ///   姿态切换时 header 不跳版。
 pub fn lines_padded(

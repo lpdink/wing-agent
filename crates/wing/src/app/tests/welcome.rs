@@ -116,7 +116,7 @@ fn an_empty_session_centers_the_block() {
     let art_top = rows
         .iter()
         .position(|row| row.contains('▀') || row.contains('▄'))
-        .expect("海鸥 / 大字在");
+        .expect("幼燕 / 大字在");
     // 状态栏 1 行 + 上方留白（30 行视口里 15 行的块按 45% 分）+ 首行。
     assert!(
         art_top >= 5,
@@ -134,7 +134,7 @@ fn an_empty_session_centers_the_block() {
     let art_top = rows
         .iter()
         .position(|row| row.contains('▀') || row.contains('▄'))
-        .expect("海鸥 / 大字在");
+        .expect("幼燕 / 大字在");
     // 状态栏 1 行 + 一格留白 + 站姿头顶的透明像素行 = 3。
     assert_eq!(art_top, 3, "有消息时只有一格呼吸：\n{body}");
 }
@@ -332,21 +332,21 @@ fn a_short_terminal_falls_back_to_the_conversation_layout() {
 #[test]
 fn narrow_terminal_drops_the_art_before_the_text() {
     let mut app = test_app();
-    // 60 列的开屏保留文字列，海鸥让位。
+    // 60 列的开屏保留文字列，幼燕让位。
     let body = frame_body(&mut app, 60, 30);
     let compacted = compact(&body);
     assert!(
         compacted.contains("wing·dev·"),
         "窄屏也要有 wordmark + 版本：\n{body}"
     );
-    // 海鸥撤了：它的琥珀喙 / 脚是只有海鸥才用的颜色，拿它当海鸥的指纹。
+    // 琥珀色只用于幼燕的喙和脚。
     let amber = ratatui::style::Color::Rgb(245, 169, 60);
-    let gull_present = app.chat.header_lines().iter().any(|line| {
+    let swallow_present = app.chat.header_lines().iter().any(|line| {
         line.spans
             .iter()
             .any(|span| span.style.fg == Some(amber) || span.style.bg == Some(amber))
     });
-    assert!(!gull_present, "窄屏先撤海鸥：\n{body}");
+    assert!(!swallow_present, "窄屏先撤幼燕：\n{body}");
 
     // 最窄档：连文字列也放不下，只剩一行 `❯ wing_` + 版本。开屏的 band 是终端整宽
     // （没有滚动条 gutter —— 空会话没有可滚的内容），所以这一档从 38 列起。
@@ -430,7 +430,7 @@ fn header_rebuilds_on_wordmark_changes_then_only_at_mascot_deadlines() {
     );
     assert_eq!(frozen, header_text(&app), "定格后同一时刻不重建");
 
-    // 海鸥是常驻 idle 循环，但重绘只发生在规划器的 deadline 上，不是每帧：
+    // 幼燕是常驻 idle 循环，但重绘只发生在规划器的 deadline 上，不是每帧：
     // 定格后连着一毫秒一毫秒地 sync，header 必须纹丝不动。
     for step in 1..6u64 {
         app.sync_welcome(
@@ -453,7 +453,7 @@ fn header_rebuilds_on_wordmark_changes_then_only_at_mascot_deadlines() {
     );
     assert_ne!(frozen, header_text(&app), "6s 后 idle 动画应当已经动过");
 
-    // 40 列会掉出整块布局（海鸥被撤），header 一定长得不一样；用 70 这种
+    // 40 列会掉出整块布局（幼燕被撤），header 一定长得不一样；用 70 这种
     // "同档、文字又刚好不省略"的宽度是测不出重建的。
     app.sync_welcome(
         &palette,
