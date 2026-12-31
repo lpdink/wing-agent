@@ -220,7 +220,8 @@ jobs:
             ${{ steps.scratch.outputs.path }}/ab/evidence/${{ github.job }}/probe-go-execution.json
             ${{ steps.scratch.outputs.path }}/ab/evidence/${{ github.job }}/collection.log
           if-no-files-found: error
-          retention-days: 14
+          # A failed side can be rerun alone for 30 days. Keep its successful peer available.
+          retention-days: 30
 
   head:
     name: Probe Coverage head

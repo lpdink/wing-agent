@@ -579,9 +579,45 @@ def test_report_failure_has_a_publishable_body(
     assert message in body.read_text()
 
 
-def workflow_config() -> dict[str, Any]:
-    path = Path(__file__).resolve().parents[2] / ".github/workflows/probe-coverage.yml"
+def workflow_config(filename: str = "probe-coverage.yml") -> dict[str, Any]:
+    path = Path(__file__).resolve().parents[2] / ".github/workflows" / filename
     return yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+
+
+def test_workflow_reads_probe_check_caches() -> None:
+    producer = workflow_config("ci.yml")["jobs"]["probe-check"]
+    consumer = workflow_config()["jobs"]["base"]
+    writer, reader = (
+        {step["uses"]: step for step in job["steps"] if "uses" in step}
+        for job in (producer, consumer)
+    )
+    push = "github.event_name == 'push' && github.ref_name == github.event.repository.default_branch"
+    restore = writer["actions/cache/restore@v5"]
+    save = writer["actions/cache/save@v5"]
+    outputs = f"steps.{restore['id']}.outputs"
+    key = f"{outputs}.cache-primary-key"
+    assert save["if"].strip() == f"{push} && {key} && {outputs}.cache-hit != 'true'"
+    assert save["with"]["key"] == "${{ " + key + " }}"
+    assert save["with"]["path"] == restore["with"]["path"]
+    for field in ("key", "path"):
+        assert (
+            reader["actions/cache/restore@v5"]["with"][field] == restore["with"][field]
+        )
+
+    rust = "Swatinem/rust-cache@v2"
+    assert writer[rust]["with"]["save-if"] == "${{ " + push + " }}"
+    assert reader[rust]["with"]["shared-key"] == writer[rust]["with"]["shared-key"]
+    assert writer["actions/checkout@v4"]["with"].get("path", ".") == "."
+    assert reader[rust]["with"]["workspaces"] == writer[rust]["with"].get(
+        "workspaces", ". -> target"
+    )
+    assert producer["env"]["CARGO_INCREMENTAL"] == consumer["env"]["CARGO_INCREMENTAL"]
+    uv = "astral-sh/setup-uv@v6"
+    assert writer[uv]["with"]["save-cache"] == "${{ " + push + " }}"
+    assert (
+        reader[uv]["with"]["cache-dependency-glob"]
+        == writer[uv]["with"]["cache-dependency-glob"]
+    )
 
 
 def test_workflow_dispatch_and_pr_routing() -> None:
@@ -625,21 +661,11 @@ def test_workflow_dispatch_and_pr_routing() -> None:
     uv = side["astral-sh/setup-uv@v6"]
     assert uv == actions["selftest"]["astral-sh/setup-uv@v6"]
     assert uv["with"]["save-cache"] == "false"
-    assert uv["with"]["cache-dependency-glob"] == "libs/wing-probe/uv.lock"
     restore = side["actions/cache/restore@v5"]
-    assert restore["with"]["path"].splitlines() == ["~/go/pkg/mod", "~/.cache/go-build"]
-    assert restore["with"]["key"] == (
-        "probe-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-"
-        "${{ hashFiles('gateway/go.mod', 'gateway/go.sum') }}"
-    )
     assert "restore-keys" not in restore["with"]
     rust = side["Swatinem/rust-cache@v2"]
     assert rust["if"] == restore["if"]
-    assert rust["with"] == {
-        "shared-key": "probe-cli",
-        "workspaces": ". -> target",
-        "save-if": "false",
-    }
+    assert rust["with"]["save-if"] == "false"
     for name in ("base", "head"):
         job = jobs[name]
         assert job["needs"] == "resolve"
@@ -895,6 +921,7 @@ def test_workflow_artifact_contract() -> None:
         job = jobs[name]
         upload = job["steps"][-1]
         assert upload["uses"] == "actions/upload-artifact@v4"
+        assert upload["with"]["retention-days"] == "30"
         assert "always()" in upload["if"] and "!cancelled()" in upload["if"]
         assert (
             upload["with"]["name"]
@@ -933,6 +960,7 @@ def test_workflow_artifact_contract() -> None:
         assert f"needs.{name}.result != 'success'" in propagate["if"]
     upload = jobs["measure"]["steps"][-1]
     assert "always()" in upload["if"] and "github.run_attempt" in upload["with"]["name"]
+    assert upload["with"]["retention-days"] == "14"
     assert upload["with"]["path"].splitlines() == [
         "ab/probe-coverage-ab.json",
         "ab/evidence/*/coverage-go.out",
@@ -942,7 +970,7 @@ def test_workflow_artifact_contract() -> None:
 
 
 def archive_comparison(
-    scratch: Path, artifacts: Path, patterns: list[str], reason: str, fail: str
+    scratch: Path, artifacts: Path, patterns: list[str], missing: str, fail: str
 ) -> None:
     for pattern in patterns:
         for source in scratch.glob(pattern):
@@ -951,7 +979,7 @@ def archive_comparison(
             shutil.copyfile(source, dest)
     for side in ("base", "head"):
         files = artifacts / "evidence" / side
-        if reason and side == "base":
+        if side == missing:
             assert not files.exists()
             continue
         expected = {ab.EXECUTION, "collection.log"}
@@ -1075,7 +1103,6 @@ sys.exit(status)
         os.environ,
         PATH=f"{tmp_path}:{os.environ['PATH']}",
         RUNNER_TEMP=str(tmp_path),
-        HEAD_SHA=head,
         SYNC_LOG=str(sync),
         TMPDIR=str(tmp_path),
         PROBE_WORKERS=jobs["head"]["env"]["PROBE_WORKERS"],
@@ -1090,21 +1117,29 @@ sys.exit(status)
         ("old", old, "旧探针环境", ""),
         ("error", no_go, "没有 Go 网关", "head"),
         ("failed-base", target_tip, "", "base"),
+        ("missing-lock", target_tip, "", "head"),
     ):
         scratch = tmp_path / name
         scratch.mkdir()
         evidence = scratch / "ab"
+        (scratch / "tools").symlink_to(tools)
+        history = scratch / "head"
+        ab.git(repo, "worktree", "add", "--detach", str(history), head)
+        missing_lock = name == "missing-lock"
+        revision = head
+        if missing_lock:
+            (history / "libs/wing-probe/uv.lock").unlink()
+            revision = commit(history, "remove probe lock")
         run_env = dict(
             env,
+            HEAD_SHA=revision,
             BASE_SHA=target,
             FAIL_SIDE=fail,
             MEASURE_RESULT="failure" if fail else "success",
         )
-        (scratch / "tools").symlink_to(tools)
-        (scratch / "head").symlink_to(repo)
         for side in ("base", "head"):
             checkout_tree = scratch / f"runner-{side}"
-            ab.git(repo, "worktree", "add", "--detach", str(checkout_tree), head)
+            ab.git(repo, "worktree", "add", "--detach", str(checkout_tree), revision)
             side_env = dict(
                 run_env,
                 SIDE=side,
@@ -1122,11 +1157,15 @@ sys.exit(status)
             )
             assert result.returncode == int(fail == side)
             assert ab.git(checkout_tree, "status", "--porcelain") == ""
-            shutil.copytree(
-                Path(side_env["SCRATCH"]) / "ab/evidence" / side,
-                evidence / "evidence" / side,
-                ignore=shutil.ignore_patterns("go-probe-*"),
+            downloaded = evidence / "evidence" / side
+            downloaded.mkdir(parents=True)
+            paths = jobs[side]["steps"][-1]["with"]["path"]
+            paths = paths.replace(
+                "${{ steps.scratch.outputs.path }}", side_env["SCRATCH"]
             )
+            for line in paths.replace("${{ github.job }}", side).splitlines():
+                if (source := Path(line)).is_file():
+                    shutil.copyfile(source, downloaded / source.name)
         result = subprocess.run(
             ["bash", "-c", combine["run"]], cwd=scratch, env=run_env
         )
@@ -1135,17 +1174,22 @@ sys.exit(status)
         data = json.loads(payload.read_text())
         assert data["target_sha"] == target
         assert data["merge_base"] == (base if target == target_tip else target)
-        assert data["head_sha"] == data["head"]["sha"] == head
-        head_report = json.loads(
-            (evidence / "evidence/head" / ab.EXECUTION).read_text()
-        )
+        assert data["head_sha"] == data["head"]["sha"] == revision
         assert bool(data["errors"]) == bool(fail)
-        if fail:
+        if missing_lock:
+            assert "standalone locked Probe project" in data["head"]["error"]
+            assert "totals" not in data["head"]
+            assert not {"patch", "changes"}.intersection(data)
+            assert data["base"]["sha"] == base and data["base"]["totals"]["covered"] > 0
+        elif fail:
             failed = evidence / "evidence" / fail
             assert json.loads((failed / ab.EXECUTION).read_text())["pytest_exit"] == 9
             assert "exited 9" in data["errors"][0] and "totals" not in data[fail]
             assert "exit status 9" in (failed / "collection.log").read_text()
         if fail != "head":
+            head_report = json.loads(
+                (evidence / "evidence/head" / ab.EXECUTION).read_text()
+            )
             assert data["head"]["totals"]["covered"] > 0
             assert head_report["coverage"]["commit"] == head
         if reason:
@@ -1156,7 +1200,7 @@ sys.exit(status)
         elif fail == "base":
             assert data["patch"]["covered"] == data["patch"]["total"] == 1
             assert "changes" not in data
-        else:
+        elif not missing_lock:
             assert data["base"]["sha"] == base
             assert data["base"]["totals"]["covered"] > 0
             assert data["patch"]["covered"] == data["patch"]["total"] == 1
@@ -1170,13 +1214,19 @@ sys.exit(status)
             )
         artifacts = tools / "artifacts"
         patterns = jobs["measure"]["steps"][-1]["with"]["path"].splitlines()
-        archive_comparison(scratch, artifacts, patterns, reason, fail)
+        missing = "head" if missing_lock else "base" if reason else ""
+        archive_comparison(scratch, artifacts, patterns, missing, fail)
         result = subprocess.run(["bash", "-c", compose["run"]], cwd=tools, env=run_env)
         assert result.returncode == int(bool(fail))
         body = (tools / "comment.md").read_text()
         assert ("无可比基线" in body) == bool(reason)
         assert reason in body and ("增量（集成" in body) == (not reason)
         assert ("❌" in body) == bool(fail)
+        if missing_lock:
+            totals = data["base"]["totals"]
+            assert "standalone locked Probe project" in body
+            assert "与事件提交不一致" not in body
+            assert f"{totals['covered']} / {totals['total']}" in body
         if fail != "head":
             assert f"{data['head']['totals']['covered']} / " in body
         shutil.rmtree(artifacts)
@@ -1189,6 +1239,7 @@ sys.exit(status)
         ),
         str(tmp_path / "failed-base/runner-base"),
         str(tmp_path / "failed-base/runner-head"),
+        str(tmp_path / "missing-lock/runner-base"),
     ]
     assert ab.git(repo, "status", "--porcelain") == ""
     assert (

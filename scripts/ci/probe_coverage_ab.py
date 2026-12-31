@@ -271,6 +271,11 @@ def check_tree(tree: Path, sha: str) -> None:
         raise ValueError(f"Go probe A/B requires a clean worktree checked out at {sha}")
 
 
+def require_head_lock(tree: Path) -> None:
+    if not (tree / "libs/wing-probe/uv.lock").is_file():
+        raise ValueError("head requires a standalone locked Probe project")
+
+
 def collect_side(
     args: argparse.Namespace, tree: Path, evidence: Path
 ) -> dict[str, Any]:
@@ -291,8 +296,8 @@ def collect_side(
         if side == "base":
             sha = git(tree, "merge-base", args.base_ref, args.head_ref).strip()
         check_tree(tree, sha)
-        if side == "head" and not (tree / "libs/wing-probe/uv.lock").is_file():
-            raise ValueError("head requires a standalone locked Probe project")
+        if side == "head":
+            require_head_lock(tree)
         if side == "base" and (gap := baseline_gap(tree, sha)):
             result.update(merge_base=sha, baseline_gap=gap)
         else:
@@ -313,6 +318,8 @@ def read_side(
         for key in ("head_sha", "target_sha"):
             if data[key] != pins[key]:
                 raise ValueError(f"{key} does not match pinned revision")
+        if name == "head":
+            require_head_lock(tree)
         if data["errors"] != []:
             raise ValueError("measurement failed: " + "; ".join(data["errors"]))
         if name == "base" and "baseline_gap" in pins:
@@ -366,8 +373,8 @@ def comparison(args: argparse.Namespace, tree: Path, work: Path) -> dict[str, An
 
     try:
         evidence.mkdir(parents=True, exist_ok=args.combine)
-        if not (tree / "libs/wing-probe/uv.lock").is_file():
-            raise ValueError("head requires a standalone locked Probe project")
+        if not args.combine:
+            require_head_lock(tree)
         head = git(
             tree,
             "rev-parse",
