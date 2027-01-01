@@ -86,6 +86,7 @@ DEFAULT_AGENT_TOOLS: tuple[str, ...] = (
     "Edit",
     "Glob",
     "Grep",
+    "WebFetch",
     "AskUserQuestion",
 )
 

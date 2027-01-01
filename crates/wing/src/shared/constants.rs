@@ -27,4 +27,5 @@ pub const TOOL_WRITE: &str = "Write";
 pub const TOOL_EDIT: &str = "Edit";
 pub const TOOL_GLOB: &str = "Glob";
 pub const TOOL_GREP: &str = "Grep";
+pub const TOOL_WEB_FETCH: &str = "WebFetch";
 pub const TOOL_ASK: &str = "AskUserQuestion";

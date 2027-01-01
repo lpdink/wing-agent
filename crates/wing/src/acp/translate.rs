@@ -651,6 +651,7 @@ fn tool_kind(tool_name: &str) -> ToolKind {
     match tool_name.to_ascii_lowercase().as_str() {
         "bash" => ToolKind::Execute,
         "read" => ToolKind::Read,
+        "webfetch" => ToolKind::Fetch,
         "write" | "edit" => ToolKind::Edit,
         "glob" | "grep" => ToolKind::Search,
         _ => ToolKind::Other,
@@ -684,6 +685,7 @@ fn tool_title(tool_name: &str, args: &serde_json::Value) -> String {
                 }
             }
         }
+        "webfetch" => str_arg(args, "url").unwrap_or_else(|| tool_name.to_string()),
         "askuserquestion" => "Ask user".to_string(),
         _ => tool_name.to_string(),
     }
@@ -993,6 +995,10 @@ mod tests {
 
     #[test]
     fn read_has_read_kind_and_file_location() {
+        assert_eq!(tool_kind("WebFetch"), ToolKind::Fetch);
+        let page = json!({"url":"https://example.org/article"});
+        assert_eq!(tool_title("WebFetch", &page), "https://example.org/article");
+        assert!(tool_locations("WebFetch", &page).is_empty());
         assert_eq!(tool_kind("Read"), ToolKind::Read);
         assert_eq!(tool_kind("read"), ToolKind::Read);
         let args = json!({"path": "/tmp/a.rs"});

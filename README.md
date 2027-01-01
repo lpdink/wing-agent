@@ -232,7 +232,7 @@ agents:
   - name: default
     model: main
     default: true
-    tools: [Bash, Read, Write, Edit, Glob, Grep, AskUserQuestion]
+    tools: [Bash, Read, Write, Edit, Glob, Grep, WebFetch, AskUserQuestion]
 ```
 
 The agent references a declared model ID (defaults to the model name). Use
@@ -383,7 +383,13 @@ Install ripgrep (`rg`) on the gateway host for `Glob` and `Grep`.
 | `Edit` | Surgical string replacement in files |
 | `Glob` | Find files by pattern |
 | `Grep` | Search file contents with regex |
+| `WebFetch` | Read a public HTTP(S) document as Markdown |
 | `AskUserQuestion` | Ask the user a question |
+
+The setup wizard includes [WebFetch](docs/webfetch.md) for new agents. To add it to an
+existing session, use `wing update SESSION_ID --tools-add WebFetch`. Public pages that
+need JavaScript can start an isolated browser. If none is installed, Wing downloads a
+verified Chrome Headless Shell on first use (101–126 MiB on supported platforms).
 
 `Bash` runs each command in a fresh `/bin/sh -c`. `WING_SESSION_ID` identifies the session.
 When available, `WING_MODEL_ID` is the configured model ID, `WING_MODEL_NAME` is the upstream

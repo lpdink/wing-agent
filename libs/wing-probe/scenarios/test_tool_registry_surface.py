@@ -52,6 +52,7 @@ async def test_config_retired_tool_names_are_tolerated(probe: Probe) -> None:
         "Grep",
         "Read",
         "Write",
+        "WebFetch",
         "MemoryQuery",
         "MemoryWrite",
     }

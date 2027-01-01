@@ -49,7 +49,7 @@ func execute(t *testing.T, snapshot Snapshot, inv Invocation, name, raw string) 
 }
 
 func TestBuiltinDeclarationsAndResultBoundary(t *testing.T) {
-	refs := []string{"Write", "Bash", "AskUserQuestion", "Edit", "Glob", "Grep", "Read"}
+	refs := []string{"Write", "Bash", "AskUserQuestion", "Edit", "Glob", "Grep", "Read", "WebFetch"}
 	registry := NewRegistry()
 	if err := InstallBuiltins(registry); err != nil {
 		t.Fatal(err)

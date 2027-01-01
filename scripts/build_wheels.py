@@ -139,6 +139,10 @@ def write_wheel(
 
         if gateway is not None:
             add(f"{stem}.data/scripts/wing-gateway", gateway, executable=True)
+            add(
+                f"{info}/licenses/WEBFETCH-NOTICES",
+                (ROOT / "gateway/WEBFETCH-NOTICES").read_bytes(),
+            )
         add(f"{info}/METADATA", f"{metadata}\n{summary}.\n".encode())
         add(f"{info}/WHEEL", wheel.encode())
         add(f"{info}/licenses/LICENSE", (ROOT / "LICENSE").read_bytes())

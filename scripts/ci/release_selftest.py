@@ -74,6 +74,10 @@ def fixture(directory: Path, project: str, defect: str = "") -> Path:
         info + "METADATA": metadata.encode(),
         info + "WHEEL": wheel.encode(),
     }
+    if project == "wing_gateway" and defect != "notices":
+        files[info + "licenses/WEBFETCH-NOTICES"] = Path(
+            "gateway/WEBFETCH-NOTICES"
+        ).read_bytes()
     if defect == "module":
         files["wing_agent/__init__.py"] = b""
     if not meta:
@@ -291,6 +295,8 @@ class WheelTests(unittest.TestCase):
                             "binary-version": "build",
                         }
                     )
+                if project == "wing_gateway":
+                    cases["notices"] = "WebFetch notices"
                 for defect, message in cases.items():
                     with self.subTest(job=job, project=project, defect=defect):
                         path = fixture(self.dist / job, project, defect)

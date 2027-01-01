@@ -80,6 +80,19 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 linux_tag(bytes(binary))
 
+    def test_gateway_includes_webfetch_notices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_wheel(
+                Path(tmp), "0.11.0", gateway=b"example", platform="macosx_13_0_arm64"
+            )
+            with ZipFile(path) as archive:
+                self.assertEqual(
+                    archive.read(
+                        "wing_gateway-0.11.0.dist-info/licenses/WEBFETCH-NOTICES"
+                    ),
+                    (ROOT / "gateway/WEBFETCH-NOTICES").read_bytes(),
+                )
+
     def test_reproducible_meta_wheel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             version = "0.11.0rc1"

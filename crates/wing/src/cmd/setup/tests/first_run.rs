@@ -75,6 +75,7 @@ async fn a_new_gateway_opens_setup_and_saves_a_usable_default() {
             "Edit",
             "Glob",
             "Grep",
+            "WebFetch",
             "AskUserQuestion"
         ])
     );

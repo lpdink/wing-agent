@@ -231,6 +231,7 @@ enum ToolRenderer {
     Edit,
     Glob,
     Grep,
+    WebFetch,
     Fallback,
 }
 
@@ -243,6 +244,7 @@ impl ToolRenderer {
             constants::TOOL_EDIT => Self::Edit,
             constants::TOOL_GLOB => Self::Glob,
             constants::TOOL_GREP => Self::Grep,
+            constants::TOOL_WEB_FETCH => Self::WebFetch,
             _ => Self::Fallback,
         }
     }
@@ -292,6 +294,12 @@ impl ToolRenderer {
                     (false, false) => format!("({path}, {pattern})"),
                 }
             }
+            Self::WebFetch => args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|url| format!("({url})"))
+                .unwrap_or_default(),
             Self::Fallback => fallback_args_summary(args),
         }
     }
@@ -300,7 +308,7 @@ impl ToolRenderer {
     fn result_strategy(&self, result: &str) -> ResultStrategy {
         match self {
             Self::Read if result.starts_with("[image: ") => ResultStrategy::Truncated,
-            Self::Read | Self::Write | Self::Edit | Self::Glob | Self::Grep => {
+            Self::Read | Self::Write | Self::Edit | Self::Glob | Self::Grep | Self::WebFetch => {
                 ResultStrategy::Hidden
             }
             Self::Bash | Self::Fallback => ResultStrategy::Truncated,
@@ -1046,6 +1054,19 @@ mod tests {
             "CRLF should be handled: {text}"
         );
         assert!(!text.contains('\r'), "no stray \\r: {text}");
+    }
+
+    #[test]
+    fn webfetch_displays_url_without_the_page_body() {
+        let mut block = ToolCallBlock::new(
+            "WebFetch".into(),
+            json!({"url":"https://example.org","limit":40}),
+            "tc-fetch".into(),
+        );
+        block.set_result("untrusted page".into(), true);
+        let text = lines_text(&block.to_lines(&p(), 10));
+        assert!(text.contains("https://example.org"));
+        assert!(!text.contains("untrusted page"));
     }
 
     #[test]

@@ -204,6 +204,13 @@ def check_wheel(path: Path, job: str, version: str, head: str, mode: Mode) -> No
     }
     if script:
         expected.add(script)
+    if project == "wing_gateway":
+        notices = info + "licenses/WEBFETCH-NOTICES"
+        require(
+            files.get(notices) == Path("gateway/WEBFETCH-NOTICES").read_bytes(),
+            "wrong or missing WebFetch notices",
+        )
+        expected.add(notices)
     # Recent maturin versions include the Rust dependency inventory by default.
     sbom = info + "sboms/wing.cyclonedx.json"
     if project == "wing_cli" and sbom in files:

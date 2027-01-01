@@ -218,7 +218,7 @@ impl Wizard {
             "providers": [provider],
             "agents": [{
                 "name": "default", "default": true, "model": model,
-                "tools": ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "AskUserQuestion"]
+                "tools": ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "AskUserQuestion"]
             }],
             "yolo": false,
             "fleet": {"enabled": false}
