@@ -33,6 +33,7 @@ var (
 type Document struct {
 	URL, Title, Markdown string
 	Rendered             bool
+	StaticFallback       bool // A browser attempt failed and the response still had readable text.
 }
 
 func Fetch(ctx context.Context, raw string) (Document, error) {
@@ -86,6 +87,7 @@ func fetch(ctx context.Context, u *url.URL, transport http.RoundTripper, browse 
 		return Document{}, ctx.Err()
 	}
 	if err == nil {
+		doc.StaticFallback = renderErr != nil
 		return doc, nil
 	}
 	return Document{}, fmt.Errorf("%w; browser: %v", err, renderErr)

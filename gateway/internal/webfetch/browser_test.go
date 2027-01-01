@@ -22,13 +22,35 @@ func browserTestChrome(t *testing.T) string {
 	if os.Getuid() == 0 && runtime.GOOS == "linux" {
 		t.Skip("Chrome cannot run sandboxed as root")
 	}
-	for _, name := range []string{"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "google-chrome", "chromium", "chromium-browser", "chrome-headless-shell", "chrome.exe"} {
+	for _, name := range []string{"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "google-chrome", "chromium", "chromium-browser"} {
 		if p, err := exec.LookPath(name); err == nil {
 			return p
 		}
 	}
 	t.Skip("sandboxed Chrome not installed")
 	return ""
+}
+
+func TestBrowserPathIgnoresWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("PATH", dir+":.")
+	for _, name := range []string{"google-chrome", "chromium", "microsoft-edge"} {
+		if err := os.WriteFile(name, []byte("unused"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path, err := browserPath(t.Context())
+	if path == "" {
+		if err == nil {
+			t.Fatal("missing reason for unavailable browser")
+		}
+	} else if err != nil || !filepath.IsAbs(path) || strings.HasPrefix(path, dir) {
+		t.Fatalf("unexpected browser %q, %v", path, err)
+	}
+	if trustedBrowserTarget(filepath.Join(dir, "chromium")) {
+		t.Fatal("trusted workspace executable")
+	}
 }
 
 // Never forward requests, including Chrome's own startup traffic.

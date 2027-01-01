@@ -48,6 +48,9 @@ func webPage(doc webfetch.Document, offset, limit int, limits *Truncation) (Outp
 	}
 	var header strings.Builder
 	fmt.Fprintf(&header, "[WebFetch %s", doc.URL)
+	if doc.StaticFallback {
+		header.WriteString(" | static only: browser rendering unavailable")
+	}
 	if doc.Title != "" {
 		fmt.Fprintf(&header, " | %.240s", doc.Title)
 	}

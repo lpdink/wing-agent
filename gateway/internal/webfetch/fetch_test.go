@@ -129,6 +129,12 @@ func TestBrowserSelection(t *testing.T) {
 			}
 			return tc.dynamic, u, nil
 		})
+		if doc.StaticFallback != (tc.dynamic == "" && tc.want != "") {
+			t.Errorf("incorrect static fallback for %+v: %+v", tc, doc)
+		}
+		if tc.dynamic == "" && tc.want == "" && (err == nil || !strings.Contains(err.Error(), "browser: unavailable")) {
+			t.Errorf("missing browser failure: %v", err)
+		}
 		if doc.Markdown != tc.want || doc.Rendered != tc.rendered || (tc.want == "") != (err != nil) {
 			t.Errorf("%+v => %+v %v", tc, doc, err)
 		}
