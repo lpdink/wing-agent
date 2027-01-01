@@ -52,3 +52,25 @@ func TestWebPageContinuation(t *testing.T) {
 		t.Fatal("offset accepted")
 	}
 }
+
+func TestWebPageBudgetAndUnicodeTitle(t *testing.T) {
+	doc := webfetch.Document{URL: "https://public.example", Title: strings.Repeat("甲", 239) + "📖尾", Markdown: "中文📖测试"}
+	limits := &Truncation{MaxLength: 3, KeepChars: 1}
+	first, err := webPage(doc, 0, webPageChars, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := first.ModelText(limits)
+	if !strings.HasSuffix(text, "\n中文📖") || !strings.Contains(text, "next offset 3") || !strings.Contains(text, strings.Repeat("甲", 239)+"📖 |") {
+		t.Fatal(text)
+	}
+	last, err := webPage(doc, 3, webPageChars, limits)
+	if err != nil || !strings.HasSuffix(last.ModelText(limits), "\n测试") {
+		t.Fatal(last, err)
+	}
+	limits.MaxLength = 0
+	empty, err := webPage(doc, 0, webPageChars, limits)
+	if err != nil || !strings.Contains(empty.ModelText(limits), "body omitted") || strings.Contains(empty.Content, "next offset") {
+		t.Fatal(empty, err)
+	}
+}

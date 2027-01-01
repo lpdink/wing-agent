@@ -127,13 +127,17 @@ func (o *outbound) RoundTrip(r *http.Request) (*http.Response, error) {
 	return o.direct.RoundTrip(r)
 }
 
-// Chromium uses a fresh loopback proxy per navigation so subresources and
-// redirects pass through the same dial policy as the initial request.
 func (o *outbound) browser(ctx context.Context, raw string) (string, string, error) {
 	path, err := browserPath(ctx)
 	if err != nil {
 		return "", "", err
 	}
+	return o.renderWithProxy(ctx, path, raw)
+}
+
+// Chromium uses a fresh loopback proxy per navigation so subresources and
+// redirects pass through the same dial policy as the initial request.
+func (o *outbound) renderWithProxy(ctx context.Context, path, raw string) (string, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -209,7 +213,11 @@ func dialTunnel(ctx context.Context, target string, p *url.URL) (net.Conn, error
 	}
 	addr := p.Host
 	if p.Port() == "" {
-		addr = net.JoinHostPort(p.Hostname(), p.Scheme)
+		port := "80"
+		if p.Scheme == "https" {
+			port = "443"
+		}
+		addr = net.JoinHostPort(p.Hostname(), port)
 	}
 	var conn net.Conn
 	var err error

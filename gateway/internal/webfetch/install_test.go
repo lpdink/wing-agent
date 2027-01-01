@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -247,5 +248,19 @@ func TestShellBadDownloadAndCache(t *testing.T) {
 	}
 	if err := lockBrowserCache(canceled, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestBrowserDiscoveryWithoutCacheHome(t *testing.T) {
+	// An unset cache root makes discovery fail locally on hosts without Chrome.
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	path, err := browserPath(t.Context())
+	if installed := systemBrowser(); installed != "" && !(runtime.GOOS == "linux" && os.Geteuid() == 0) {
+		if err != nil || path != installed {
+			t.Fatalf("expected %q, got %q, %v", installed, path, err)
+		}
+	} else if err == nil || path != "" {
+		t.Fatalf("unexpected executable %q", path)
 	}
 }

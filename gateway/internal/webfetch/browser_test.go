@@ -215,7 +215,7 @@ exit 1
 	}
 	args := string(data)
 	for _, flag := range []string{
-		"--proxy-server=http://127.0.0.1:1234", "--proxy-bypass-list=<-loopback>", "--disable-quic",
+		"--proxy-server=http://127.0.0.1:1234", "--proxy-bypass-list=<-loopback>", "--disable-quic", "--disable-dev-shm-usage",
 		"disable_non_proxied_udp", "--remote-debugging-pipe", "--user-data-dir=" + dir,
 	} {
 		if !strings.Contains(args, flag) {

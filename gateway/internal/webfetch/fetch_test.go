@@ -3,12 +3,16 @@ package webfetch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type fixture func(http.ResponseWriter, *http.Request)
@@ -225,5 +229,71 @@ func TestDeclaredEncodingIsDocumentSpecific(t *testing.T) {
 	doc, _, err := get(t.Context(), articleURL, response(200, "", "<html><meta charset=gbk><p>\xd6\xd0\xce\xc4</p>"))
 	if err != nil || doc.Markdown != "中文" {
 		t.Fatal(doc, err)
+	}
+}
+
+func TestConcurrentPages(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const calls = 8
+	for _, dynamic := range []bool{false, true} {
+		var active atomic.Int32
+		limit := int32(6)
+		if dynamic {
+			limit = 2
+		}
+		ready := make(chan struct{})
+		release := sync.OnceFunc(func() { close(ready) })
+		// Hold the first group until every slot is occupied, without relying on timing.
+		wait := func() {
+			n := active.Add(1)
+			defer active.Add(-1)
+			if n > limit {
+				t.Errorf("concurrent calls %d exceed %d", n, limit)
+			}
+			if n == limit {
+				release()
+			}
+			select {
+			case <-ready:
+			case <-ctx.Done():
+			}
+		}
+		done := make(chan error, calls)
+		content := func(path string) string { return fmt.Sprintf("<main><h1>Page</h1><p>Value %s</p></main>", path) }
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			wait()
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, content(r.URL.Path))
+		}))
+		testProxyEnv(t, server.URL)
+		for i := range calls {
+			go func() {
+				u := &url.URL{Scheme: "http", Host: "public.example", Path: fmt.Sprintf("/%d", i)}
+				var d Document
+				var err error
+				if dynamic {
+					d, err = fetch(ctx, u, response(200, "text/html", "Loading..."), func(_ context.Context, raw string) (string, string, error) {
+						wait()
+						return content(u.Path), raw, nil
+					})
+				} else {
+					d, err = Fetch(ctx, u.String())
+				}
+				if err == nil && (d.Rendered != dynamic || d.URL != u.String() || d.Markdown != "# Page\n\nValue "+u.Path) {
+					err = fmt.Errorf("%s returned %+v", u, d)
+				}
+				done <- err
+			}()
+		}
+		for range calls {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}
+		server.Close()
+		if len(fetchSlots) != 0 || len(browsers) != 0 || ctx.Err() != nil {
+			t.Fatalf("fetch slots %d render slots %d: %v", len(fetchSlots), len(browsers), ctx.Err())
+		}
 	}
 }

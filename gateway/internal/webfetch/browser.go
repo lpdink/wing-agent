@@ -55,6 +55,7 @@ func render(ctx context.Context, executable, proxyURL, rawURL string) (html stri
 		chromedp.ProxyServer("http://"+addr.String()), chromedp.Flag("proxy-bypass-list", "<-loopback>"),
 		chromedp.Flag("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE "+addr.Addr().String()),
 		chromedp.Flag("disable-quic", true), chromedp.Flag("disable-breakpad", true),
+		chromedp.Flag("disable-dev-shm-usage", true),
 		chromedp.Flag("force-webrtc-ip-handling-policy", "disable_non_proxied_udp"),
 		chromedp.Flag("webrtc-ip-handling-policy", "disable_non_proxied_udp"),
 	)

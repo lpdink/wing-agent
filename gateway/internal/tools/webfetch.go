@@ -41,6 +41,11 @@ func webPage(doc webfetch.Document, offset, limit int, limits *Truncation) (Outp
 	if offset >= total {
 		return Output{}, fail("WebFetch: offset %d beyond document (%d characters)", offset, total)
 	}
+	// Budget the body before computing continuation. The source and spill
+	// metadata stay visible even under a small result budget, as with Bash.
+	if limits != nil && limits.MaxLength >= 0 {
+		limit = min(limit, limits.MaxLength)
+	}
 	var header strings.Builder
 	fmt.Fprintf(&header, "[WebFetch %s", doc.URL)
 	if doc.Title != "" {
@@ -61,13 +66,17 @@ func webPage(doc webfetch.Document, offset, limit int, limits *Truncation) (Outp
 			if i := strings.LastIndex(text, "\n\n"); i >= len(text)*3/4 {
 				text = text[:i+2]
 			}
-			fmt.Fprintf(&header, " | next offset %d", offset+utf8.RuneCountInString(text))
+			if limit > 0 {
+				fmt.Fprintf(&header, " | next offset %d", offset+utf8.RuneCountInString(text))
+			} else {
+				header.WriteString(" | body omitted: max_length=0")
+			}
 		}
 		fmt.Fprintf(&header, " | offset %d", offset)
 	}
 	header.WriteString("]\n")
 	header.WriteString(text)
-	return Output{Content: header.String()}, nil
+	return Output{Content: header.String(), budgeted: true}, nil
 }
 
 func runeOffset(text string, n int) int {

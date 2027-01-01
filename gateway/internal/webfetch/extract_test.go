@@ -151,3 +151,17 @@ func TestReadingNoiseAndStructure(t *testing.T) {
 		}
 	}
 }
+
+func TestLeadAndArticleSelection(t *testing.T) {
+	for _, tc := range []struct{ source, want string }{
+		{`<aside>subscribe</aside><article><h1>Title</h1><p>The only article on this page.</p></article>`, "# Title\n\nThe only article on this page."},
+		{"<h1>Heading</h1>\n  <p>Intro</p>\n<main>Text</main>", "# Heading\n\nIntro\n\nText"},
+		{`<h1>Site</h1><aside>Unrelated</aside><main>Text</main>`, "Text"},
+		{`<main class="footnotes"><p>Notes</p></main>`, "Notes"},
+	} {
+		_, md, err := extract(tc.source, articleURL)
+		if err != nil || strings.TrimSpace(md) != tc.want {
+			t.Errorf("%s: %q, %v", tc.source, md, err)
+		}
+	}
+}

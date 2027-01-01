@@ -176,10 +176,7 @@ func TestBrowserUpstreamFailures(t *testing.T) {
 }
 
 func TestAnonymousBrowserFallback(t *testing.T) {
-	browserTestChrome(t)
-	if systemBrowser() == "" {
-		t.Skip("no system browser")
-	}
+	chrome := browserTestChrome(t)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != "public.example" || r.Method != "GET" {
 			w.WriteHeader(http.StatusForbidden)
@@ -205,7 +202,12 @@ func TestAnonymousBrowserFallback(t *testing.T) {
 	}))
 	defer upstream.Close()
 	testProxyEnv(t, upstream.URL)
-	doc, err := Fetch(t.Context(), "http://public.example/")
+	o := newOutbound()
+	defer o.close()
+	u := &url.URL{Scheme: "http", Host: "public.example", Path: "/"}
+	doc, err := fetch(t.Context(), u, o, func(ctx context.Context, raw string) (string, string, error) {
+		return o.renderWithProxy(ctx, chrome, raw)
+	})
 	if err != nil || !doc.Rendered || !strings.Contains(doc.Markdown, "Fetched 200") ||
 		!strings.Contains(doc.Markdown, "$$\n\\sqrt[3]{x}\n$$") || !strings.Contains(doc.Markdown, `$\sqrt[3]{y}$`) {
 		t.Fatalf("%+v %v", doc, err)
