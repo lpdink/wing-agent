@@ -10,6 +10,19 @@ import (
 	"testing"
 )
 
+// Under -race the first PDFium compilation alone can exceed the extraction
+// deadline. Prime only the compiled code and keep each document in its own pool.
+func warmPDFCompiler(t *testing.T) {
+	t.Helper()
+	pool, err := newPDFPool(t.Context(), pdfRuntime)
+	if err != nil {
+		t.Fatalf("compile embedded PDFium: %v", err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatalf("close PDFium warmup pool: %v", err)
+	}
+}
+
 // Build a PDF with compressed page streams and a real cross-reference table.
 func pdfFixture(encrypted bool, pages ...string) []byte {
 	var b bytes.Buffer
@@ -51,6 +64,7 @@ func pdfFixture(encrypted bool, pages ...string) []byte {
 }
 
 func TestPDFMarkdown(t *testing.T) {
+	warmPDFCompiler(t)
 	data := pdfFixture(false, `BT /F 12 Tf 48 740 Td (Abstract) Tj
 0 -28 Td (The first sentence continues across this line) Tj
 0 -14 Td (and ends here.) Tj
@@ -66,6 +80,7 @@ func TestPDFMarkdown(t *testing.T) {
 }
 
 func TestPDFRejects(t *testing.T) {
+	warmPDFCompiler(t)
 	dense := strings.Repeat("("+strings.Repeat("a", 30000)+") Tj 0 -12 Td ", 5)
 	for _, tt := range []struct {
 		name string
@@ -99,6 +114,7 @@ func TestPDFCanceled(t *testing.T) {
 }
 
 func TestPDFMemoryLimit(t *testing.T) {
+	warmPDFCompiler(t)
 	// A ceiling below the embedded module's minimum must fail closed.
 	if got, err := extractPDF(t.Context(), nil, pdfRuntime.WithMemoryLimitPages(1)); got != "" || err == nil || !strings.Contains(err.Error(), "initialize PDF parser") {
 		t.Fatalf("startup: %q, %v", got, err)

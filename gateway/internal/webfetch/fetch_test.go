@@ -52,6 +52,7 @@ func TestResponseTypes(t *testing.T) {
 }
 
 func TestStaticFailures(t *testing.T) {
+	warmPDFCompiler(t)
 	for _, tc := range []struct {
 		status             int
 		kind, body, reason string
