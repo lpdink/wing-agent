@@ -37,7 +37,7 @@ var errDOMLimit = errors.New("HTML exceeds WebFetch DOM limits")
 
 // Preflight the HTML before allocating a node and attribute slice for every tag.
 func checkMarkup(source string) error {
-	if len(source) > 32<<20 {
+	if len(source) > maxBody {
 		return errDOMLimit
 	}
 	z := html.NewTokenizer(strings.NewReader(source))
@@ -102,7 +102,7 @@ func extract(source string, base *url.URL) (title, markdown string, err error) {
 			}
 		}
 	}
-	if body == nil {
+	if body == nil || hidden(body) || hidden(body.Parent) {
 		return title, "", nil
 	}
 	p := extractPage{base: base, original: original, tabs: tabs}
@@ -150,11 +150,12 @@ func omit(n *html.Node) bool {
 	case "navigation", "search", "banner", "dialog", "alertdialog", "tooltip", "menubar", "menu", "toolbar":
 		return true
 	}
-	if _, ok := dom.GetAttribute(n, "hidden"); ok || strings.EqualFold(htmlAttr(n, "aria-hidden"), "true") ||
-		hiddenStyle.MatchString(htmlAttr(n, "style")) {
-		return true
-	}
-	return clutter.MatchString(htmlAttr(n, "class")) || clutter.MatchString(htmlAttr(n, "id"))
+	return hidden(n) || clutter.MatchString(htmlAttr(n, "class")) || clutter.MatchString(htmlAttr(n, "id"))
+}
+
+func hidden(n *html.Node) bool {
+	_, ok := dom.GetAttribute(n, "hidden")
+	return ok || strings.EqualFold(htmlAttr(n, "aria-hidden"), "true") || hiddenStyle.MatchString(htmlAttr(n, "style"))
 }
 
 func withinArticle(n *html.Node) bool {

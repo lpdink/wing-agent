@@ -191,17 +191,23 @@ func TestAnonymousBrowserFallback(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
-		io.WriteString(w, `<main>Loading...</main><script>
+		io.WriteString(w, `<body hidden><main><h1>Report</h1><p>Unconfirmed preview</p></main><script>
  window.onerror=(message)=>document.querySelector("main").textContent=message;
  const worker=new Worker('/task.js');
  worker.onerror=e=>document.querySelector("main").textContent="worker error "+e.message;
- worker.onmessage=e=>document.querySelector("main").innerHTML='<h1>Worker</h1><p>Fetched '+e.data+'</p>';
+ worker.onmessage=e=>{
+   document.body.hidden=false;
+   document.querySelector("main").innerHTML='<h1>Worker</h1><p>Fetched '+e.data+'</p>' +
+     '<math display="block" alttext="\\sqrt[3]{x}"><mroot><mi>x</mi><mn>3</mn></mroot></math>' +
+     '<math><semantics><mroot><mi>y</mi><mn>3</mn></mroot><annotation encoding="application/x-tex">\\sqrt[3]{y}</annotation></semantics></math>';
+ };
  </script>`)
 	}))
 	defer upstream.Close()
 	testProxyEnv(t, upstream.URL)
 	doc, err := Fetch(t.Context(), "http://public.example/")
-	if err != nil || !doc.Rendered || !strings.Contains(doc.Markdown, "Fetched 200") {
+	if err != nil || !doc.Rendered || !strings.Contains(doc.Markdown, "Fetched 200") ||
+		!strings.Contains(doc.Markdown, "$$\n\\sqrt[3]{x}\n$$") || !strings.Contains(doc.Markdown, `$\sqrt[3]{y}$`) {
 		t.Fatalf("%+v %v", doc, err)
 	}
 }

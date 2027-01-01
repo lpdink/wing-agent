@@ -118,6 +118,11 @@ func TestBrowserRejectsFailures(t *testing.T) {
 			fmt.Fprint(w, `<body>Wait<script>setTimeout(() => location.replace('/error'), 200)</script>`)
 		case "/error":
 			http.Error(w, "Long article with a misleading response", http.StatusForbidden)
+		case "/partial":
+			const fragment = "<main><h1>Reports</h1><p>Partial page.</p></main>"
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/200", len(fragment)-1))
+			w.WriteHeader(http.StatusPartialContent)
+			fmt.Fprint(w, fragment)
 		case "/attachment":
 			w.Header().Set("Content-Disposition", `attachment; filename="test.html"`)
 			fmt.Fprint(w, "download")
@@ -129,7 +134,7 @@ func TestBrowserRejectsFailures(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	for _, tc := range []struct{ path, reason string }{{"/redirect", "403"}, {"/attachment", ""}, {"/loop", "excessive"}, {"/large", "limit"}} {
+	for _, tc := range []struct{ path, reason string }{{"/redirect", "403"}, {"/partial", "206"}, {"/attachment", ""}, {"/loop", "excessive"}, {"/large", "limit"}} {
 		t.Run(tc.path[1:], func(t *testing.T) {
 			html, final, err := render(t.Context(), chrome, proxy, browserTestOrigin+tc.path)
 			if err == nil || !strings.Contains(err.Error(), tc.reason) || html != "" || final != "" {

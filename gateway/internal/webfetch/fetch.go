@@ -148,16 +148,16 @@ func get(ctx context.Context, u *url.URL, transport http.RoundTripper) (Document
 	}
 	base := res.Request.URL
 	kind := res.Header.Get("Content-Type")
-	if kind == "" {
-		kind = http.DetectContentType(data)
-	}
 	mimeType, _, _ := mime.ParseMediaType(kind)
+	if mimeType == "" {
+		mimeType, _, _ = mime.ParseMediaType(http.DetectContentType(data))
+	}
 	doc := Document{URL: base.String()}
 	switch {
 	case mimeType == "application/pdf" || bytes.HasPrefix(data, []byte("%PDF-")):
 		doc.Markdown, err = pdfMarkdown(ctx, data)
 	case mimeType == "text/html" || mimeType == "application/xhtml+xml":
-		text, e := decode(data, kind)
+		text, e := decode(data, kind, true)
 		if e != nil {
 			return Document{}, false, e
 		}
@@ -167,7 +167,7 @@ func get(ctx context.Context, u *url.URL, transport http.RoundTripper) (Document
 	case strings.HasPrefix(mimeType, "text/"), mimeType == "application/json", strings.HasSuffix(mimeType, "+json"),
 		mimeType == "application/xml", strings.HasSuffix(mimeType, "+xml"), mimeType == "application/javascript",
 		mimeType == "application/octet-stream" && strings.HasPrefix(http.DetectContentType(data), "text/plain"):
-		doc.Markdown, err = decode(data, kind)
+		doc.Markdown, err = decode(data, kind, false)
 	default:
 		return Document{}, false, fmt.Errorf("unsupported content type %q", mimeType)
 	}
@@ -185,8 +185,14 @@ func readLimited(r io.Reader) ([]byte, error) {
 	return data, err
 }
 
-func decode(data []byte, kind string) (string, error) {
-	enc, name, certain := charset.DetermineEncoding(data, kind)
+func decode(data []byte, kind string, html bool) (string, error) {
+	// Only an HTML document can declare its encoding in a meta element. For
+	// native text let the detector see at most the BOM and the HTTP header.
+	sample := data
+	if !html {
+		sample = data[:min(3, len(data))]
+	}
+	enc, name, certain := charset.DetermineEncoding(sample, kind)
 	if name != "utf-8" && (certain || name != "windows-1252" || !utf8.Valid(data)) {
 		var err error
 		data, err = readLimited(enc.NewDecoder().Reader(bytes.NewReader(data)))
@@ -201,9 +207,6 @@ func decode(data []byte, kind string) (string, error) {
 }
 
 func htmlDocument(text string, base *url.URL) (Document, error) {
-	if len(text) > maxBody {
-		return Document{}, errors.New("HTML exceeds 16 MiB limit")
-	}
 	title, md, err := extract(text, base)
 	if err != nil {
 		return Document{}, err
@@ -213,7 +216,7 @@ func htmlDocument(text string, base *url.URL) (Document, error) {
 	if len(md) < 5000 && (missingPage.MatchString(title) || missingPage.MatchString(md)) {
 		return Document{}, errors.New("page reports that the requested document was not found")
 	}
-	if md == "" || blocked(title, md) || (strings.HasPrefix(md, "# ") && !strings.Contains(md, "\n")) {
+	if md == "" || blocked(title, md) {
 		return Document{}, errShell
 	}
 	return Document{URL: base.String(), Title: title, Markdown: md}, nil
@@ -234,6 +237,16 @@ func blocked(title, md string) bool {
 	}
 	if len(md) > 3000 {
 		return false
+	}
+	for strings.HasPrefix(md, "#") {
+		line, tail, _ := strings.Cut(md, "\n")
+		if !strings.HasPrefix(strings.TrimLeft(line, "#"), " ") {
+			break
+		}
+		md = strings.TrimSpace(tail)
+	}
+	if md == "" {
+		return true
 	}
 	switch t {
 	case "access denied", "captcha", "login required", "security check", "登录", "sign in", "log in":

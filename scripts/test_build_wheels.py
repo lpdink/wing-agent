@@ -86,6 +86,12 @@ class ReleaseTests(unittest.TestCase):
                 Path(tmp), "0.11.0", gateway=b"example", platform="macosx_13_0_arm64"
             )
             with ZipFile(path) as archive:
+                metadata = BytesParser().parsebytes(
+                    archive.read("wing_gateway-0.11.0.dist-info/METADATA")
+                )
+                self.assertEqual(
+                    metadata.get_all("License-File"), ["LICENSE", "WEBFETCH-NOTICES"]
+                )
                 self.assertEqual(
                     archive.read(
                         "wing_gateway-0.11.0.dist-info/licenses/WEBFETCH-NOTICES"

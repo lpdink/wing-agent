@@ -115,6 +115,8 @@ def write_wheel(
     )
     if meta:
         metadata += f"Requires-Dist: wing-cli=={version}\nRequires-Dist: wing-gateway=={version}\n"
+    else:
+        metadata += "License-File: WEBFETCH-NOTICES\n"
     wheel = (
         "Wheel-Version: 1.0\nGenerator: build_wheels.py\n"
         f"Root-Is-Purelib: {str(meta).lower()}\nTag: {tag}\n"

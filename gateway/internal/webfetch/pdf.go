@@ -23,7 +23,6 @@ import (
 
 const (
 	pdfPagesPerMiB  = (1 << 20) / (64 << 10)
-	pdfMaxInput     = 32 << 20
 	pdfMaxPages     = 500
 	pdfMaxPageChars = 128 << 10
 	pdfMaxOutput    = 4 << 20
@@ -55,8 +54,8 @@ func extractPDF(ctx context.Context, data []byte, cfg wazero.RuntimeConfig) (md 
 			md, err = "", ctx.Err()
 		}
 	}()
-	if len(data) > pdfMaxInput {
-		return "", errors.New("PDF exceeds 32 MiB input limit")
+	if len(data) > maxBody {
+		return "", errors.New("PDF exceeds 16 MiB input limit")
 	}
 	select {
 	case pdfSlot <- struct{}{}:

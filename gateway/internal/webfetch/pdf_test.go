@@ -75,7 +75,7 @@ func TestPDFRejects(t *testing.T) {
 		{"invalid", []byte("%PDF-1.5\ninvalid"), "open PDF"},
 		{"encrypted", pdfFixture(true, ""), "encrypted PDF"},
 		{"no text", pdfFixture(false, "0 0 612 792 re f"), "OCR"},
-		{"size", make([]byte, pdfMaxInput+1), "input limit"},
+		{"size", make([]byte, maxBody+1), "input limit"},
 		{"pages", pdfFixture(false, make([]string, pdfMaxPages+1)...), "pages"},
 		{"page text", pdfFixture(false, "BT /F 10 Tf 40 700 Td "+dense+" ET"), "too much text"},
 	} {

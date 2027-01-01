@@ -177,7 +177,7 @@ func (b *browserBudget) navigate(ctx context.Context, rawURL string) (browserSna
 			}
 		case *network.EventResponseReceived:
 			if e.RequestID == doc {
-				if status := e.Response.Status; status < 200 || status >= 300 || status == 204 || status == 205 {
+				if status := e.Response.Status; status < 200 || status >= 300 || status == 204 || status == 205 || status == 206 {
 					b.abort(fmt.Errorf("browser HTTP status %d", status))
 				}
 				if mime := e.Response.MimeType; mime != "text/html" && mime != "application/xhtml+xml" {
@@ -258,6 +258,13 @@ const snapshotScript = `(async () => {
       for (const attr of Array.from(el.attributes)) {
         if (!shown || attr.value.length > 8192 || !keepAttribute.test(attr.name)) el.removeAttribute(attr.name);
         else size += attr.value.length;
+      }
+      // MathML annotations hold the author's source, even when only the
+      // presentation tree is painted. Copy just TeX for visible formulas.
+      if (shown && node.localName === 'math') {
+        const tex = node.querySelector('annotation[encoding="application/x-tex" i],annotation[encoding="application/tex" i]')?.textContent || node.getAttribute('alttext');
+        if (tex && tex.length <= 8192) { el.setAttribute('alttext', tex); size += tex.length; }
+        if (node.getAttribute('display') === 'block') el.setAttribute('display', 'block');
       }
       parent.append(el);
       let children = (node.shadowRoot || node).childNodes;

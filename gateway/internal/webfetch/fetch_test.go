@@ -187,3 +187,43 @@ func TestCancelStopsRenderingAndReleasesSlots(t *testing.T) {
 		t.Fatal("render slot leaked")
 	}
 }
+
+func TestPageSelectionUsesVisibleBody(t *testing.T) {
+	for _, source := range []string{
+		`<h1>Reports</h1><p>Loading...</p><script>load()</script>`,
+		`<h2>Reports</h2>`, `<body hidden><p>Temporary preview</p>`,
+		`<html style="display:none"><body>Private draft</body></html>`,
+		`<body aria-hidden="true"><p>placeholder</p></body>`,
+	} {
+		static := response(200, "text/html", source)
+		doc, err := fetch(t.Context(), articleURL, static, func(_ context.Context, u string) (string, string, error) { return "<h1>Reports</h1><p>42</p>", u, nil })
+		if err != nil || !doc.Rendered || doc.Markdown != "# Reports\n\n42" {
+			t.Fatal(source, doc, err)
+		}
+		_, err = fetch(t.Context(), articleURL, static, func(context.Context, string) (string, string, error) { return "", "", errors.New("offline") })
+		if !errors.Is(err, errShell) {
+			t.Fatal(source, err)
+		}
+	}
+	doc, err := htmlDocument(`<h1>Headline</h1><p>Lead.</p><main><p>Loading... is a placeholder.</p></main>`, articleURL)
+	if err != nil || doc.Title != "Headline" || doc.Markdown != "# Headline\n\nLead.\n\nLoading... is a placeholder." {
+		t.Fatal(doc, err)
+	}
+}
+
+func TestDeclaredEncodingIsDocumentSpecific(t *testing.T) {
+	for _, tc := range []struct{ kind, body string }{
+		{"text/markdown", "# 中文教程\n```html\n<meta charset=gbk>\n```"},
+		{"application/json", `{"language":"中文","example":"<meta charset=gbk>"}`},
+		{"text/plain", `中文<meta charset=gbk>`},
+	} {
+		doc, _, err := get(t.Context(), articleURL, response(200, tc.kind, tc.body))
+		if err != nil || doc.Markdown != tc.body {
+			t.Fatal(doc, err)
+		}
+	}
+	doc, _, err := get(t.Context(), articleURL, response(200, "", "<html><meta charset=gbk><p>\xd6\xd0\xce\xc4</p>"))
+	if err != nil || doc.Markdown != "中文" {
+		t.Fatal(doc, err)
+	}
+}

@@ -62,6 +62,9 @@ func readingArea(body *html.Node) *html.Node {
 	}
 	all := measure(body)
 	if mains == 1 && main.score > 0 && main.replies == all.replies {
+		if main.headings == 0 && all.headings == 1 {
+			includeLead(main.node)
+		}
 		return main.node
 	}
 	if articles == 1 && article.score > 0 && article.score*3 >= all.score*2 &&
@@ -98,6 +101,27 @@ func includeNotes(body, root *html.Node) {
 		if !inside && !dom.ContainsNode(n, func(c *html.Node) bool { return c == root }) {
 			dom.RemoveNode(n)
 			root.AppendChild(n)
+		}
+	}
+}
+
+// Documents sometimes put the title and lead just before the main landmark.
+func includeLead(main *html.Node) {
+	var lead []*html.Node
+	for n := main.PrevSibling; n != nil; n = n.PrevSibling {
+		if n.Type == html.TextNode && strings.TrimSpace(n.Data) == "" {
+			continue
+		}
+		if n.DataAtom != atom.P && n.DataAtom != atom.H1 {
+			return
+		}
+		lead = append(lead, n)
+		if n.DataAtom == atom.H1 {
+			for _, item := range lead {
+				dom.RemoveNode(item)
+				main.InsertBefore(item, main.FirstChild)
+			}
+			return
 		}
 	}
 }
