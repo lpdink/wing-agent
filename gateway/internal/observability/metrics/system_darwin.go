@@ -23,6 +23,7 @@ func currentRSSBytes() (uint64, bool) {
 		_            [4]uint64
 		_            [12]int32
 	}
+	//lint:ignore SA1019 x/sys has no libSystem wrapper for proc_pidinfo in CGO-free builds.
 	n, _, errno := unix.Syscall6(unix.SYS_PROC_INFO, procInfoCallPIDInfo, uintptr(os.Getpid()), procPIDTaskInfo,
 		0, uintptr(unsafe.Pointer(&task)), unsafe.Sizeof(task))
 	if errno != 0 || n != unsafe.Sizeof(task) {

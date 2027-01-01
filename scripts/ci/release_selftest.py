@@ -42,6 +42,8 @@ def fixture(directory: Path, project: str, defect: str = "") -> Path:
     path = directory / f"{stem}-py3-none-{tag}.whl"
     metadata = f"Metadata-Version: 2.4\nName: {project.replace('_', '-')}\nVersion: {VERSION}\nRequires-Python: >=3.12\n"
     metadata += "License-Expression: Apache-2.0\nLicense-File: LICENSE\n"
+    if project == "wing_gateway" and defect != "notices-header":
+        metadata += "License-File: WEBFETCH-NOTICES\n"
     if defect == "expression":
         metadata = metadata.replace("Apache-2.0", "MIT")
     if defect == "missing-expression":
@@ -74,6 +76,10 @@ def fixture(directory: Path, project: str, defect: str = "") -> Path:
         info + "METADATA": metadata.encode(),
         info + "WHEEL": wheel.encode(),
     }
+    if project == "wing_gateway" and defect != "notices":
+        files[info + "licenses/WEBFETCH-NOTICES"] = Path(
+            "gateway/WEBFETCH-NOTICES"
+        ).read_bytes()
     if defect == "module":
         files["wing_agent/__init__.py"] = b""
     if not meta:
@@ -291,6 +297,9 @@ class WheelTests(unittest.TestCase):
                             "binary-version": "build",
                         }
                     )
+                if project == "wing_gateway":
+                    cases["notices"] = "WebFetch notices"
+                    cases["notices-header"] = "License-File"
                 for defect, message in cases.items():
                     with self.subTest(job=job, project=project, defect=defect):
                         path = fixture(self.dist / job, project, defect)

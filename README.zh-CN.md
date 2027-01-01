@@ -65,6 +65,8 @@ export PATH="$HOME/.wing/bin:$PATH"
 | Anthropic | `https://api.anthropic.com` | `/v1/messages` |
 | DeepSeek | `https://api.deepseek.com` | `/chat/completions` |
 
+向导新建的智能体可用 [WebFetch](docs/webfetch.md) 读取公开网页和文字版 PDF。动态渲染仅使用网关主机已安装的 Chrome、Chromium 或 Edge。浏览器不可用时，Wing 返回可读的静态正文或说明失败原因。已有会话可用 `wing update SESSION_ID --tools-add WebFetch` 添加。
+
 向导保存时不会联网验证。进入对话后，发一句「用一个字形容飞行」试试。模型服务商可能收到文件内容并计费。网关默认关闭鉴权，请保持回环监听。
 
 每次新开终端时，再执行一遍安装器输出的 `export PATH` 命令，也可以把它加入 Shell 启动文件。用 `wing status` 查看网关状态，用 `wing models` 查看已配置的模型。

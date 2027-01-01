@@ -204,6 +204,13 @@ def check_wheel(path: Path, job: str, version: str, head: str, mode: Mode) -> No
     }
     if script:
         expected.add(script)
+    if project == "wing_gateway":
+        notices = info + "licenses/WEBFETCH-NOTICES"
+        require(
+            files.get(notices) == Path("gateway/WEBFETCH-NOTICES").read_bytes(),
+            "wrong or missing WebFetch notices",
+        )
+        expected.add(notices)
     # Recent maturin versions include the Rust dependency inventory by default.
     sbom = info + "sboms/wing.cyclonedx.json"
     if project == "wing_cli" and sbom in files:
@@ -220,8 +227,14 @@ def check_wheel(path: Path, job: str, version: str, head: str, mode: Mode) -> No
             "Version": version,
             "Requires-Python": ">=3.12",
             "License-Expression": "Apache-2.0",
-            "License-File": "LICENSE",
         },
+    )
+    license_files = ["LICENSE"]
+    if project == "wing_gateway":
+        license_files.append("WEBFETCH-NOTICES")
+    require(
+        sorted(metadata.get_all("License-File", [])) == license_files,
+        "wrong License-File headers",
     )
     require("License" not in metadata, "conflicting License header")
     metadata_versions = metadata.get_all("Metadata-Version", [])

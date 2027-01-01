@@ -115,6 +115,8 @@ def write_wheel(
     )
     if meta:
         metadata += f"Requires-Dist: wing-cli=={version}\nRequires-Dist: wing-gateway=={version}\n"
+    else:
+        metadata += "License-File: WEBFETCH-NOTICES\n"
     wheel = (
         "Wheel-Version: 1.0\nGenerator: build_wheels.py\n"
         f"Root-Is-Purelib: {str(meta).lower()}\nTag: {tag}\n"
@@ -139,6 +141,10 @@ def write_wheel(
 
         if gateway is not None:
             add(f"{stem}.data/scripts/wing-gateway", gateway, executable=True)
+            add(
+                f"{info}/licenses/WEBFETCH-NOTICES",
+                (ROOT / "gateway/WEBFETCH-NOTICES").read_bytes(),
+            )
         add(f"{info}/METADATA", f"{metadata}\n{summary}.\n".encode())
         add(f"{info}/WHEEL", wheel.encode())
         add(f"{info}/licenses/LICENSE", (ROOT / "LICENSE").read_bytes())
