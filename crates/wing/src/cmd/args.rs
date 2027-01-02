@@ -51,8 +51,8 @@ pub struct RunArgs {
     /// Answer a pending Ask by its tool_call_id — routes the prompt to that
     /// ask's feedback waiter instead of the session inbox.
     ///
-    /// Find the id with `wing asks <sid>` (the pending-ask query): a pending
-    /// ask's tool call is not on the chain yet, so `wing tail` cannot see it.
+    /// Requires -r/--resume with the original session ID. Find the call ID
+    /// with `wing asks <sid>`, then use `wing run -r <sid> --tool-call-id <id> -p <answer>`.
     /// The gateway rejects the answer if no active waiter matches the id.
     #[arg(long = "tool-call-id")]
     pub tool_call_id: Option<String>,

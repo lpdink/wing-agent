@@ -705,7 +705,7 @@ fn misplaced_tool_call_id_error(tool_call_id: Option<&str>) -> Option<String> {
     let tool_call_id = tool_call_id?;
     Some(format!(
         "top-level --tool-call-id only applies to stdio mode (wing -p ... --tool-call-id {tool_call_id}); \
-         with a subcommand put it after the subcommand, e.g. `wing run --tool-call-id {tool_call_id} ...`. \
+         with `wing run` use `wing run -r <sid> --tool-call-id {tool_call_id} -p <answer>`. \
          wing refuses it here instead of ignoring it."
     ))
 }

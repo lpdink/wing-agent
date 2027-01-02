@@ -2735,9 +2735,12 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     assert_eq!(stub.path_hits("/api/wake/create").len(), before);
 
     // 3) 回答 ask（`--tool-call-id`）：派发时那条订阅还在武装，别再登记
+    let sends_before = stub.path_hits("/api/session/send").len();
     let (code, stdout, stderr) = run_wing_with_env(
         &[
             "run",
+            "-r",
+            SESSION_ID,
             "-p",
             "red",
             "--tool-call-id",
@@ -2761,6 +2764,10 @@ async fn run_notify_registration_and_its_four_opt_outs() {
         before,
         "回答 ask 不得再登记一条同源订阅"
     );
+    assert_eq!(stub.path_hits("/api/session/send").len(), sends_before + 1);
+    let answer = body_of(&stub, "/api/session/send");
+    assert_eq!(answer["session_id"], SESSION_ID);
+    assert_eq!(answer["tool_call_id"], "call-42");
 
     // 4) 没有父会话也没有 `--to`：静默关闭（不是错误）
     let (code, stdout, stderr) = run_wing_with_env(&["run", "-p", "x"], &stub.home, &[]).await;
