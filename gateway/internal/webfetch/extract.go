@@ -64,26 +64,31 @@ func checkMarkup(source string) error {
 	return errDOMLimit
 }
 
-func extract(source string, base *url.URL) (title, markdown string, err error) {
+func extract(source string, base *url.URL) (Document, error) {
+	var title string
 	if err := checkMarkup(source); err != nil {
-		return "", "", err
+		return Document{}, err
 	}
 	doc, err := html.Parse(strings.NewReader(source))
 	if err != nil {
-		return "", "", err
+		return Document{}, err
 	}
 	original := base
 	wechat := weChatArticle(original)
-	var body *html.Node
+	var body, firstImage *html.Node
 	tabs := make(map[string]bool)
 	var baseSet bool
 	count := 0
 	for n := range doc.Descendants() {
 		count++
 		if count > 120000 {
-			return "", "", errDOMLimit
+			return Document{}, errDOMLimit
 		}
 		switch n.DataAtom {
+		case atom.Img:
+			if dom.HasID(n, "normal_note_first_img") {
+				firstImage = n
+			}
 		case atom.Div:
 			if wechat {
 				restoreWeChatArticle(n)
@@ -108,11 +113,11 @@ func extract(source string, base *url.URL) (title, markdown string, err error) {
 		}
 	}
 	if body == nil || hidden(body) || hidden(body.Parent) {
-		return title, "", nil
+		return Document{Title: title}, nil
 	}
 	p := extractPage{base: base, original: original, tabs: tabs}
 	if err := p.clean(body, 0); err != nil {
-		return title, "", err
+		return Document{}, err
 	}
 	root := readingArea(body)
 	if title == "" {
@@ -125,8 +130,9 @@ func extract(source string, base *url.URL) (title, markdown string, err error) {
 	}
 	includeNotes(body, root)
 	dom.RemoveNode(root)
+	photoNote := firstImage != nil && xhsNote(original) && hasPhotoCaption(root, firstImage)
 	out, err := markdownConverter.ConvertNode(root, converter.WithMaxBytes(24<<20))
-	return title, string(out), err
+	return Document{Title: title, Markdown: string(out), photoNote: photoNote}, err
 }
 
 func htmlAttr(n *html.Node, key string) string { return dom.GetAttributeOr(n, key, "") }

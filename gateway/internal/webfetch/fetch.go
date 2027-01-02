@@ -25,13 +25,15 @@ import (
 const maxBody = 16 << 20
 
 var (
-	browsers   = make(chan struct{}, 2)
-	fetchSlots = make(chan struct{}, 6)
-	errShell   = errors.New("page showed only a loading, login or verification screen")
+	browsers        = make(chan struct{}, 2)
+	fetchSlots      = make(chan struct{}, 6)
+	errVerification = errors.New("site requires login or verification")
+	errShell        = errors.New("page showed only a loading, login or verification screen")
 )
 
 type Document struct {
 	URL, Title, Markdown string
+	photoNote            bool
 	Rendered             bool
 	StaticFallback       bool // A browser attempt failed and the response still had readable text.
 }
@@ -142,6 +144,9 @@ func get(ctx context.Context, u *url.URL, transport http.RoundTripper) (Document
 		return Document{}, true, err
 	}
 	defer res.Body.Close()
+	if verificationPage(res.Request.URL) {
+		return Document{}, false, errVerification
+	}
 	if s := res.StatusCode; s < 200 || s >= 300 || s == http.StatusPartialContent {
 		return Document{}, (s == 403 || s == 503) && res.Header.Get("Retry-After") == "", fmt.Errorf("HTTP %d %s", s, http.StatusText(s))
 	}
@@ -165,9 +170,7 @@ func get(ctx context.Context, u *url.URL, transport http.RoundTripper) (Document
 			return Document{}, false, e
 		}
 		doc, err = htmlDocument(text, base)
-		// A mobile photo note can be complete with only an image and caption.
-		photoNote := xhsNote(base) && strings.Contains(text, `id="normal_note_first_img"`) && strings.HasPrefix(doc.Markdown, "![](")
-		short := !photoNote && readingScore(doc.Markdown) < 400 && bytes.Contains(bytes.ToLower(data), []byte("<script"))
+		short := !doc.photoNote && readingScore(doc.Markdown) < 400 && bytes.Contains(bytes.ToLower(data), []byte("<script"))
 		return doc, errors.Is(err, errShell) || (err == nil && (short || strings.HasPrefix(base.Fragment, "/"))), err
 	case strings.HasPrefix(mimeType, "text/"), mimeType == "application/json", strings.HasSuffix(mimeType, "+json"),
 		mimeType == "application/xml", strings.HasSuffix(mimeType, "+xml"), mimeType == "application/javascript",
@@ -213,21 +216,25 @@ func decode(data []byte, kind string, html bool) (string, error) {
 
 func htmlDocument(text string, base *url.URL) (Document, error) {
 	if verificationPage(base) {
-		return Document{}, errors.New("site requires login or verification")
+		return Document{}, errVerification
 	}
-	title, md, err := extract(text, base)
+	doc, err := extract(text, base)
 	if err != nil {
 		return Document{}, err
 	}
-	title = strings.Join(strings.Fields(title), " ")
-	md = strings.TrimSpace(md)
-	if len(md) < 5000 && (missingPage.MatchString(title) || missingPage.MatchString(md)) {
+	doc.URL = base.String()
+	doc.Title = strings.Join(strings.Fields(doc.Title), " ")
+	doc.Markdown = strings.TrimSpace(doc.Markdown)
+	if len(doc.Markdown) < 5000 && (missingPage.MatchString(doc.Title) || missingPage.MatchString(doc.Markdown)) {
 		return Document{}, errors.New("page reports that the requested document was not found")
 	}
-	if md == "" || blocked(title, md) {
+	if shareVerification(base, doc.Title, doc.Markdown) {
+		return Document{}, errVerification
+	}
+	if doc.Markdown == "" || blocked(doc.Title, doc.Markdown) {
 		return Document{}, errShell
 	}
-	return Document{URL: base.String(), Title: title, Markdown: md}, nil
+	return doc, nil
 }
 
 // Some sites serve the same missing-page template with HTTP 200 and 404.
@@ -261,10 +268,6 @@ func blocked(title, md string) bool {
 		return true
 	}
 	m := strings.ToLower(md)
-	if t == "安全限制" && strings.Contains(m, "switch to a secure network and retry") ||
-		strings.HasPrefix(m, "当前环境异常，完成验证后即可继续访问") && strings.Contains(m, "去验证") {
-		return true
-	}
 	switch strings.Trim(m, "# .…!\t\n") {
 	case "loading", "加载中", "正在加载", "载入中", "please wait", "sign in", "log in", "登录", "enable javascript":
 		return true

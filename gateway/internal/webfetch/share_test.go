@@ -66,12 +66,52 @@ func TestShareVerification(t *testing.T) {
 	for _, raw := range []string{"https://www.xiaohongshu.com/website-login/error?redirectPath=private", "https://mp.weixin.qq.com/mp/wappoc_appmsgcaptcha?target_url=private"} {
 		u, _ := url.Parse(raw)
 		body := strings.Repeat("unrelated page chrome ", 200)
-		if _, retry, err := get(t.Context(), u, response(200, "text/html", body)); err == nil || retry || !strings.Contains(err.Error(), "verification") || strings.Contains(err.Error(), "private") {
-			t.Errorf("accepted verification page or leaked redirect: %v retry=%t", err, retry)
+		for _, resp := range []fixture{response(200, "text/html", body), response(200, "text/plain", body), response(403, "text/html", body)} {
+			if _, retry, err := get(t.Context(), u, resp); err != errVerification || retry {
+				t.Errorf("verification response: %v retry=%t", err, retry)
+			}
 		}
 		doc, err := fetch(t.Context(), articleURL, response(200, "text/html", "<script></script>preview"), func(context.Context, string) (string, string, error) { return body, raw, nil })
 		if err != nil || !doc.StaticFallback || doc.Markdown != "preview" {
 			t.Fatalf("lost preview: %+v %v", doc, err)
+		}
+	}
+}
+
+func TestShareVerificationTemplatesAreSiteSpecific(t *testing.T) {
+	for _, tc := range []struct{ raw, body string }{
+		{"https://www.xiaohongshu.com/explore/1", `<title>安全限制</title><p>IP at risk. Switch to a secure network and retry.</p>`},
+		{"https://mp.weixin.qq.com/s/post", `<h2>环境异常</h2><p>当前环境异常，完成验证后即可继续访问。</p><a href="/verify">去验证</a>`},
+	} {
+		u, _ := url.Parse(tc.raw)
+		if _, retry, err := get(t.Context(), u, response(200, "text/html", tc.body)); err != errVerification || retry {
+			t.Errorf("%s: %v retry=%t", u, err, retry)
+		}
+		doc, retry, err := get(t.Context(), articleURL, response(200, "text/html", tc.body+"<p>Help article</p>"))
+		if err != nil || retry || !strings.Contains(doc.Markdown, "Help article") {
+			t.Errorf("rejected help article: %+v retry=%t %v", doc, retry, err)
+		}
+	}
+}
+
+func TestSharePhotoNeedsVisibleCaption(t *testing.T) {
+	u, _ := url.Parse("https://www.xiaohongshu.com/discovery/item/123")
+	const image = `<img id="normal_note_first_img" src="/cover.jpg">`
+	const caption = `<div class="author-desc">Caption</div>`
+	if doc, err := extract(image+caption, nil); err != nil || doc.photoNote {
+		t.Fatalf("treated unscoped markup as a note: %+v %v", doc, err)
+	}
+	for _, body := range []string{
+		image,
+		image + `<div hidden>` + caption + `</div>`,
+		`<img src="/banner.jpg"><script>const template = '` + image + `';</script>` + caption,
+		image + `<main>` + caption + `</main>`,
+	} {
+		doc, err := fetch(t.Context(), u, response(200, "text/html", body+`<script></script>`), func(context.Context, string) (string, string, error) {
+			return image + `<p>Actual caption from hydration</p>`, u.String(), nil
+		})
+		if err != nil || !doc.Rendered || !strings.Contains(doc.Markdown, "Actual caption") {
+			t.Errorf("lost dynamic caption: %+v %v", doc, err)
 		}
 	}
 }

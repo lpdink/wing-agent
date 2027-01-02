@@ -93,7 +93,8 @@ async def test_webfetch_model_roundtrip_and_public_boundary(tmp_path: Path) -> N
             assert "# 指南" in content and "NOISE" not in content
             assert "static only" not in content
             preview = results["preview"]
-            assert preview["tool_success"] and "static only" in preview["tool_result"]
+            assert preview["tool_success"]
+            assert preview["tool_result"].startswith("[WebFetch static only: ")
             assert preview["tool_result"].endswith("\n静态正文")
             shell = results["shell"]
             assert not shell["tool_success"]
@@ -126,7 +127,7 @@ async def test_webfetch_mobile_shares(tmp_path: Path) -> None:
         if request.path == "/discovery/item/123":
             html = (
                 '<img id="normal_note_first_img" src="/photo.jpg">'
-                "<p>图文笔记</p><script></script>"
+                '<div class="author-desc">图文笔记</div><script></script>'
             )
         elif request.path == "/s/post":
             html = (

@@ -66,7 +66,8 @@ func TestExtract(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			title, md, err := extract(tt.html, base)
+			doc, err := extract(tt.html, base)
+			title, md := doc.Title, doc.Markdown
 			if err != nil || title != tt.title {
 				t.Fatalf("title %q, err %v", title, err)
 			}
@@ -98,7 +99,7 @@ func TestExtractLimits(t *testing.T) {
 		strings.Repeat("<br>", 125000),
 		strings.Repeat("<br>", 260000),
 	} {
-		if _, _, err := extract(source, nil); !errors.Is(err, errDOMLimit) {
+		if _, err := extract(source, nil); !errors.Is(err, errDOMLimit) {
 			t.Fatalf("size %d: %v", len(source), err)
 		}
 	}
@@ -110,7 +111,8 @@ func TestExtractOutsideLandmark(t *testing.T) {
 		`<article>Long question with a short answer</article><div class="comment">yes</div>`,
 		`<main>Long question with a short answer</main><footer role="contentinfo"><ol class="footnotes"><li>yes</li></ol></footer>`,
 	} {
-		_, md, err := extract(html, nil)
+		doc, err := extract(html, nil)
+		md := doc.Markdown
 		if err != nil || !strings.HasPrefix(md, "Long question") || !strings.HasSuffix(md, "yes") || strings.Count(md, "yes") != 1 {
 			t.Fatalf("%q, %v", md, err)
 		}
@@ -118,7 +120,8 @@ func TestExtractOutsideLandmark(t *testing.T) {
 }
 
 func TestExtractMalformed(t *testing.T) {
-	_, md, err := extract(`<main><p>one<p>two<details><summary>three</summary>secret</details><table><tr><td colspan="9999999999999999">four`, nil)
+	doc, err := extract(`<main><p>one<p>two<details><summary>three</summary>secret</details><table><tr><td colspan="9999999999999999">four`, nil)
+	md := doc.Markdown
 	if err != nil || !strings.Contains(md, "one\n\ntwo") || !strings.Contains(md, "three") || strings.Contains(md, "secret") || !strings.Contains(md, "four") {
 		t.Fatalf("%q, %v", md, err)
 	}
@@ -136,7 +139,8 @@ func TestReadingNoiseAndStructure(t *testing.T) {
  <span class="katex-display"><math><msub> <mi>x</mi> <mn>2</mn> </msub><annotation>noise</annotation></math></span>
  <span class="math">\[E=mc^2\]</span>
  <aside class="footnotes"><p id="fn">Footnote</p></aside></div>`
-	_, md, err := extract(source, articleURL)
+	doc, err := extract(source, articleURL)
+	md := doc.Markdown
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +163,8 @@ func TestLeadAndArticleSelection(t *testing.T) {
 		{`<h1>Site</h1><aside>Unrelated</aside><main>Text</main>`, "Text"},
 		{`<main class="footnotes"><p>Notes</p></main>`, "Notes"},
 	} {
-		_, md, err := extract(tc.source, articleURL)
+		doc, err := extract(tc.source, articleURL)
+		md := doc.Markdown
 		if err != nil || strings.TrimSpace(md) != tc.want {
 			t.Errorf("%s: %q, %v", tc.source, md, err)
 		}
