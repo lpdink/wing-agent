@@ -56,6 +56,7 @@ pub struct Toast {
     pub message: String,
     pub kind: ToastKind,
     expires_at: Option<Instant>,
+    compact_text: Option<&'static str>,
 }
 
 impl Toast {
@@ -81,6 +82,7 @@ impl Toast {
             message: message.into(),
             kind,
             expires_at: None,
+            compact_text: None,
         }
     }
 
@@ -89,7 +91,13 @@ impl Toast {
             message,
             kind,
             expires_at: Some(Instant::now() + duration),
+            compact_text: None,
         }
+    }
+
+    pub(crate) fn with_compact_text(mut self, text: &'static str) -> Self {
+        self.compact_text = Some(text);
+        self
     }
 
     /// Persistent toasts have no deadline and must never arm an expiry timer.
@@ -120,12 +128,43 @@ pub fn render_toast(
     buf: &mut Buffer,
     palette: &ThemePalette,
 ) -> Option<Rect> {
-    if toast.is_expired() || area.width < MIN_TERMINAL_WIDTH {
+    if toast.is_expired() || area.is_empty() {
+        return None;
+    }
+    let content_width = toast.message.width();
+    if let Some(text) = toast.compact_text
+        && (area.height < 5
+            || area.width < MIN_TERMINAL_WIDTH
+            || content_width + 2 > usize::from(area.width.saturating_sub(EDGE_PADDING)))
+    {
+        let text = if text.width() <= usize::from(area.width) {
+            text
+        } else {
+            "!"
+        };
+        let width = text.width() as u16;
+        let compact = Rect::new(
+            area.right() - width,
+            area.y + u16::from(area.height > 1),
+            width,
+            1,
+        );
+        Clear.render(compact, buf);
+        Paragraph::new(text)
+            .style(
+                Style::default()
+                    .fg(palette.text)
+                    .bg(toast.kind.bg_color(palette)),
+            )
+            .render(compact, buf);
+        return Some(compact);
+    }
+    if area.width < MIN_TERMINAL_WIDTH {
         return None;
     }
 
     // Use display width (handles CJK correctly).
-    let content_width = toast.message.width() as u16;
+    let content_width = content_width as u16;
     let toast_width = (content_width + 4)
         .min(MAX_WIDTH)
         .min(area.width - EDGE_PADDING);
