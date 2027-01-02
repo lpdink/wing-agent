@@ -70,8 +70,10 @@ pub const FILTER_HELP: &str = "\
 Filter by element(s): repeatable / comma-separated values combine as a union \
 (`user,content` = user text + assistant text only). `assistant` selects a \
 message's own elements (reasoning + content + tool_call); `all` is unfiltered. \
-Only the selected elements are printed — in text and `--json` alike (tool \
-results print as a 500-char peek in text mode).";
+Only the selected elements are printed in text and `--json`. Text shows tool \
+result status ([success], [failed], or [unknown]) and up to 500 characters of \
+output. Filtered JSON includes the optional boolean `tool_success` when the \
+result has a known status.";
 
 /// One `--filter` name as spelled on the command line: the CLI surface of the
 /// element vocabulary (the `#[value(name = …)]` spellings are what `--help`
@@ -477,9 +479,18 @@ fn message_body_lines(msg: &SessionMessage, filter: Filter) -> Vec<String> {
                 }
             }
             Element::ToolResult => {
+                let status = match msg.tool_success {
+                    Some(true) => "success",
+                    Some(false) => "failed",
+                    None => "unknown",
+                };
                 let tool_call_id = msg.tool_call_id.as_deref().unwrap_or("");
                 lines.push(String::new());
-                lines.push(format!("  ← {tool_call_id}"));
+                if tool_call_id.is_empty() {
+                    lines.push(format!("  ← [{status}]"));
+                } else {
+                    lines.push(format!("  ← {tool_call_id} [{status}]"));
+                }
                 // Truncate long tool results.
                 let display = common::truncate_chars(&msg.content, 500);
                 lines.push(format!("  {display}"));
@@ -531,6 +542,7 @@ fn json_payload(selected: &[HistoryRow], filter: Filter) -> Vec<Value> {
 /// none, matching the projection) and `content` whenever a text element is
 /// selected (the projection always emits `content`). `reasoning_content` /
 /// `tool_calls` / `tool_call_id` appear only when the message carries them.
+/// A selected tool result includes `tool_success` when its status is known.
 fn element_record(msg: &SessionMessage, selection: Selection) -> Value {
     let mut record = Map::new();
     record.insert(
@@ -562,6 +574,9 @@ fn element_record(msg: &SessionMessage, selection: Selection) -> Value {
                     msg.tool_call_id.as_deref().unwrap_or(""),
                 );
                 record.insert("content".to_string(), Value::String(msg.content.clone()));
+                if let Some(success) = msg.tool_success {
+                    record.insert("tool_success".to_string(), Value::Bool(success));
+                }
             }
         }
     }
@@ -1287,17 +1302,51 @@ mod tests {
         // `all` reuses the tool-result rendering verbatim — a tool message is its result element and nothing
         // else (hence exactly the 3 result lines: blank, `← id`, truncated body). Pinning the whole body is the
         // point: a second renderer would add lines. `--json` carries the stored content in full.
-        let long = "x".repeat(600);
+        let long = "界".repeat(501);
         let msg = decoded(json!({
             "role": "tool",
             "uuid": "u3",
             "tool_call_id": "tc1",
+            "tool_success": false,
             "content": long,
         }));
         let lines = message_body_lines(&msg, filter("all"));
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert!(!lines.join("\n").contains(&long), "no untruncated copy");
-        assert!(lines[2].ends_with("..."), "{:?}", lines[2]);
+        assert_eq!(
+            lines,
+            [
+                "",
+                "  ← tc1 [failed]",
+                &format!("  {}...", "界".repeat(497))
+            ]
+        );
+        let record = element_record(&msg, filter("tool_result").elements());
+        assert_eq!(record["content"], json!(long));
+        assert_eq!(record["tool_success"], json!(false));
+    }
+
+    #[test]
+    fn tool_result_without_id_keeps_status_even_when_empty() {
+        let filter = filter("tool_result");
+        let mut raw = json!({"role": "tool", "uuid": "t", "content": ""});
+        for status in [None, Some(Value::Null), Some(Value::Bool(true))] {
+            let mut expected = json!({"uuid": "t", "content": ""});
+            let label = match status {
+                Some(Value::Bool(true)) => {
+                    expected["tool_success"] = json!(true);
+                    "success"
+                }
+                _ => "unknown",
+            };
+            if let Some(status) = status {
+                raw["tool_success"] = status;
+            }
+            let msg = decoded(raw.clone());
+            assert_eq!(
+                message_body_lines(&msg, filter),
+                ["", &format!("  ← [{label}]"), "  "]
+            );
+            assert_eq!(element_record(&msg, filter.elements()), expected);
+        }
     }
 
     #[test]

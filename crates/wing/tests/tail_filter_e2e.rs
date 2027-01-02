@@ -18,6 +18,7 @@
 
 use std::path::PathBuf;
 
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -59,7 +60,7 @@ fn history() -> serde_json::Value {
 // ============================================================
 // Fake gateway: minimal HTTP/1.1
 // ============================================================
-async fn handle_conn(mut stream: TcpStream) {
+async fn handle_conn(mut stream: TcpStream, messages: Value) {
     let mut buf: Vec<u8> = Vec::new();
     loop {
         let Some((head, _body)) = read_request(&mut stream, &mut buf).await else {
@@ -84,7 +85,7 @@ async fn handle_conn(mut stream: TcpStream) {
                 "template_name": null,
                 "workspace": null,
                 "status": "inactive",
-                "messages": history(),
+                "messages": messages,
                 "agent": null,
             })
             .to_string(),
@@ -113,8 +114,7 @@ const REPORTED_FILTER: &str = "user,content";
 
 /// Bind a port, publish it in a scratch `WING_HOME`, serve the fixed history.
 async fn start_gateway(tag: &str) -> PathBuf {
-    let handler = |stream, ()| handle_conn(stream);
-    let (home, _port) = start_fake_gateway("wing-tail-filter", tag, (), handler).await;
+    let (home, _port) = start_fake_gateway("wing-tail-filter", tag, history(), handle_conn).await;
     home
 }
 
@@ -270,6 +270,123 @@ async fn the_default_filter_is_all() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(default, explicit, "head shares the default");
 
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+async fn query_history(home: &std::path::Path, direction: &str, options: &[&str]) -> String {
+    let mut args = vec![direction, SESSION_ID];
+    args.extend_from_slice(options);
+    let (code, stdout, stderr) = run_wing(&args, home).await;
+    assert_eq!(code, 0, "{args:?}: {stderr}");
+    assert!(stderr.is_empty(), "{args:?}: {stderr}");
+    stdout
+}
+
+fn text_rows(stdout: &str) -> impl Iterator<Item = &str> {
+    const DIVIDER: &str = "─────────────────────────────────────────────\n";
+    stdout
+        .strip_prefix(DIVIDER)
+        .and_then(|stdout| stdout.strip_suffix(DIVIDER))
+        .unwrap_or_else(|| panic!("missing history dividers: {stdout}"))
+        .split(DIVIDER)
+}
+
+fn expected_tool_rows(results: &[&Value], labels: &[&str]) -> Vec<String> {
+    results
+        .iter()
+        .zip(labels)
+        .map(|(result, label)| {
+            let uuid = result["uuid"].as_str().unwrap();
+            let id = result["tool_call_id"].as_str().unwrap();
+            let content = result["content"].as_str().unwrap();
+            format!("[tool] {uuid}\n\n  ← {id} [{label}]\n  {content}\n")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn head_and_tail_preserve_tool_result_status() {
+    let snapshot = include_str!("fixtures/wire_events.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["type"] == "sync_session")
+        .unwrap();
+    let messages = &snapshot["messages"];
+    let results: Vec<_> = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    let labels = ["failed", "success", "unknown"];
+    assert_eq!(results.len(), labels.len());
+    let expected = expected_tool_rows(&results, &labels);
+    let projected: Vec<_> = results
+        .iter()
+        .map(|message| {
+            let mut record = json!({
+                "uuid": message["uuid"],
+                "tool_call_id": message["tool_call_id"],
+                "content": message["content"],
+            });
+            if let Some(success) = message["tool_success"].as_bool() {
+                record["tool_success"] = json!(success);
+            }
+            record
+        })
+        .collect();
+    let (home, _) = start_fake_gateway(
+        "wing-tail-filter",
+        "tool-status",
+        messages.clone(),
+        handle_conn,
+    )
+    .await;
+
+    for (direction, boundary) in [("head", &projected[..1]), ("tail", &projected[2..])] {
+        let raw = query_history(&home, direction, &["--json"]).await;
+        assert_eq!(&serde_json::from_str::<Value>(&raw).unwrap(), messages);
+        let default = query_history(&home, direction, &[]).await;
+        let default_rows: Vec<_> = text_rows(&default).collect();
+        assert_eq!(
+            default_rows.len(),
+            messages.as_array().unwrap().len(),
+            "{default}"
+        );
+        let default_tools: Vec<_> = default_rows
+            .into_iter()
+            .filter(|row| row.starts_with("[tool] "))
+            .collect();
+        assert_eq!(default_tools, expected, "{default}");
+        let filtered = query_history(&home, direction, &["-t", "tool_result"]).await;
+        assert_eq!(
+            text_rows(&filtered).collect::<Vec<_>>(),
+            expected,
+            "{filtered}"
+        );
+        let json = query_history(&home, direction, &["-t", "tool_result", "--json"]).await;
+        assert_eq!(
+            serde_json::from_str::<Vec<Value>>(&json).unwrap(),
+            projected
+        );
+        let limited = query_history(
+            &home,
+            direction,
+            &["-t", "tool_result", "-n", "1", "--json"],
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Vec<Value>>(&limited).unwrap(),
+            boundary
+        );
+    }
+
+    let tail = query_history(&home, "tail", &["-n", "2", "-t", "tool_result"]).await;
+    assert_eq!(
+        text_rows(&tail).collect::<Vec<_>>(),
+        expected[1..],
+        "{tail}"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 
