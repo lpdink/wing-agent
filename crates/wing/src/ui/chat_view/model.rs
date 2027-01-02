@@ -23,6 +23,7 @@ use crate::shared::panels::ask::AskPanel;
 use crate::shared::panels::picker::ModelPanel;
 use crate::ui::cached_cell::CachedCell;
 use crate::ui::cells::ask_msg::AskMessage;
+use crate::ui::cells::diff_view::DiffView;
 use crate::ui::cells::thinking::ThinkingBlock;
 use crate::ui::cells::tool_call::ToolStatus;
 
@@ -32,7 +33,23 @@ use super::PendingMessage;
 use super::Submission;
 use super::media;
 
+#[cfg(all(test, debug_assertions))]
+thread_local! {
+    static DIFF_LOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIFF_LOCATION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIFF_HEIGHT_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl ChatView {
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn take_replay_diff_work() -> (usize, usize, usize) {
+        (
+            DIFF_LOCATIONS.replace(0),
+            DIFF_LOCATION_READS.replace(0),
+            DIFF_HEIGHT_REBUILDS.replace(0),
+        )
+    }
+
     /// The header lines as last set (tests read them back).
     #[cfg(test)]
     pub(crate) fn header_lines(&self) -> &[Line<'static>] {
@@ -197,9 +214,11 @@ impl ChatView {
     /// never stored across events — anchored insertion below moves cells,
     /// so any cached index would silently go stale.
     pub fn tool_call_index(&self, tool_call_id: &str) -> Option<usize> {
-        self.cells.iter().rposition(
-            |c| matches!(c.cell(), ChatCell::ToolCall(block) if block.tool_call_id == tool_call_id),
-        )
+        self.cells.iter().rposition(|c| {
+            #[cfg(all(test, debug_assertions))]
+            DIFF_LOCATION_READS.update(|count| count + 1);
+            matches!(c.cell(), ChatCell::ToolCall(block) if block.tool_call_id == tool_call_id)
+        })
     }
 
     /// Anchor a derived cell (Todo/Diff) directly after the ToolCall cell that produced it.
@@ -221,20 +240,53 @@ impl ChatView {
         tool_call_id: &str,
         cell: ChatCell,
     ) -> Result<usize, Box<ChatCell>> {
-        let Some(mut at) = self.tool_call_index(tool_call_id) else {
+        let Some(at) = self.derived_cell_insert_index(tool_call_id) else {
             return Err(Box::new(cell));
         };
+        self.insert_cell(at, cell);
+        Ok(at)
+    }
+
+    /// Insert a consecutive run of replayed diffs, preserving the order within the run.
+    /// If the tool call is missing, append as live diffs do and return no ask shift point.
+    /// Diffs have no separator, thinking or ask setup. A middle insertion dirties the
+    /// height suffix once, while tail appends are picked up as unmeasured cells.
+    pub(crate) fn insert_replayed_diffs(
+        &mut self,
+        tool_call_id: &str,
+        first: DiffView,
+        siblings: Vec<DiffView>,
+    ) -> Option<usize> {
+        let at = self.derived_cell_insert_index(tool_call_id);
+        let cells = std::iter::once(first)
+            .chain(siblings)
+            .map(|diff| CachedCell::new(ChatCell::Diff(diff)));
+        match at {
+            Some(at) if at < self.cells.len() => {
+                #[cfg(all(test, debug_assertions))]
+                DIFF_HEIGHT_REBUILDS.update(|count| count + 1);
+                self.cell_heights.structure_changed(at);
+                drop(self.cells.splice(at..at, cells));
+            }
+            _ => self.cells.extend(cells),
+        }
+        at
+    }
+
+    fn derived_cell_insert_index(&self, tool_call_id: &str) -> Option<usize> {
+        #[cfg(all(test, debug_assertions))]
+        DIFF_LOCATIONS.update(|count| count + 1);
+        let mut at = self.tool_call_index(tool_call_id)?;
         // Sibling group = contiguous derived cells anchored to this ToolCall. NOTE: new anchored derived cell
         // types must be registered in this matches!, or they sort before earlier siblings and break order.
-        while self
-            .cells
-            .get(at + 1)
-            .is_some_and(|c| matches!(c.cell(), ChatCell::Diff(_) | ChatCell::Todo(_)))
-        {
+        while self.cells.get(at + 1).is_some_and(|c| {
+            #[cfg(all(test, debug_assertions))]
+            DIFF_LOCATION_READS.update(|count| count + 1);
+            matches!(c.cell(), ChatCell::Diff(_) | ChatCell::Todo(_))
+        }) {
             at += 1;
         }
-        self.insert_cell(at + 1, cell);
-        Ok(at + 1)
+        Some(at + 1)
     }
 
     /// Remove the Ask cell with the given tool_call_id from the chat view.
@@ -706,6 +758,10 @@ impl ChatView {
             msg.esc_closes_aside = self.ask_esc_closes_aside;
         }
         if index < self.cells.len() {
+            #[cfg(all(test, debug_assertions))]
+            if matches!(&cell, ChatCell::Diff(_)) {
+                DIFF_HEIGHT_REBUILDS.update(|count| count + 1);
+            }
             self.cell_heights.structure_changed(index);
         }
         self.cells.insert(index, CachedCell::new(cell));
