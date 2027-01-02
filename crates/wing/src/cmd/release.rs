@@ -28,6 +28,7 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use serde::Serialize;
+use unicode_width::UnicodeWidthStr;
 
 use super::common;
 
@@ -95,7 +96,15 @@ async fn release_inner(session_ids: &[String]) -> Result<ReleaseOutput> {
 }
 
 fn print_text(output: &ReleaseOutput) {
-    let id_w = 30;
+    // Keep the original 30-column minimum. Cap alignment at 128 display columns
+    // so oversized IDs cannot pad every row arbitrarily. Always print the full ID.
+    let id_w = output
+        .results
+        .iter()
+        .map(|r| r.session_id.width())
+        .max()
+        .unwrap_or_default()
+        .clamp(30, 128);
     let result_w = 10;
     println!("{:id_w$} {:<result_w$} DETAIL", "SESSION ID", "RESULT");
     println!("{}", "-".repeat(id_w + result_w + 30));
@@ -107,11 +116,11 @@ fn print_text(output: &ReleaseOutput) {
         } else {
             "skipped"
         };
+        let session_id = &r.session_id;
+        let padding = id_w.saturating_sub(session_id.width());
         println!(
-            "{:id_w$} {:<result_w$} {}",
-            common::truncate_chars(&r.session_id, id_w),
-            result,
-            r.detail
+            "{session_id}{:padding$} {:<result_w$} {}",
+            "", result, r.detail
         );
     }
 }
