@@ -1151,22 +1151,11 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
                 Err(e) => {
                     return Err(e);
                 }
-                Ok(setup::SetupOutcome::Quit) => {
-                    // 终端恢复后打印：配置仍不可用时的出路。路径取后端权威值，
-                    // 拿不到就省略那半句。会话必须先收尾，否则 raw mode 下的输出会
-                    // 变成阶梯状输出。
+                Ok(setup::SetupOutcome::Quit { config_path }) => {
+                    // 会话先收尾，避免 raw mode 下的阶梯状输出。
                     let session = tui::end_tui_session();
                     screen?;
                     session?;
-                    let config_path = watch
-                        .run(async {
-                            Ok(http
-                                .settings_get()
-                                .await
-                                .ok()
-                                .map(|state| state.config_path))
-                        })
-                        .await?;
                     use std::io::Write;
                     writeln!(
                         std::io::stderr(),
