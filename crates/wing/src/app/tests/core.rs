@@ -1,7 +1,4 @@
-//! Composition-root tests — frame gate and session-scoped caches.
-//!
-//! Moved out of `app/mod.rs` when the lanes moved out of the composition
-//! root: the assertions are unchanged, only their file changed.
+//! App composition tests for frame scheduling, input-to-frame behavior, and session-scoped caches.
 
 use super::support::*;
 use crate::app::*;
@@ -56,6 +53,104 @@ fn test_should_draw_now_full_redraw_immediate() {
     app.last_draw = std::time::Instant::now();
     app.needs_full_redraw = true;
     assert!(app.should_draw_now());
+}
+
+#[test]
+fn folded_text_paste_stays_on_one_row_and_sends_once_from_every_source() {
+    use crate::app::intent::{FetchPayload, FetchResult};
+    use crate::tui::{ClipboardEvent, ClipboardPayload};
+    use crate::util::clipboard_paste::PasteOutcome;
+    use crossterm::event::KeyCode;
+    use ratatui::layout::Position;
+
+    #[derive(Debug)]
+    enum Source {
+        Terminal,
+        Osc,
+        Local,
+    }
+
+    const MIB: usize = 1 << 20;
+    let digits = "100\n".repeat(MIB / 4 - 1) + "1000";
+    let dense = "x".to_owned() + &"\n".repeat(MIB - 2) + "x";
+    let mut terminal = test_terminal(120, 40);
+    let mut control = app_with_draft("前后");
+    draw(&mut control, &mut terminal);
+    let single_line_height = control.geometry.composer_rect().height;
+
+    for source in [Source::Terminal, Source::Osc, Source::Local] {
+        for (raw, normalized, extra_lines) in [
+            (digits.as_str(), digits.as_str(), 262_143),
+            (dense.as_str(), dense.as_str(), 1_048_574),
+            ("a\rb\r\nc\nd", "a\nb\nc\nd", 3),
+        ] {
+            let case = format!("{source:?}, +{extra_lines} lines");
+            let mut app = app_with_draft("前后");
+            let mut terminal = test_terminal(120, 40);
+            app.input.move_left();
+            match source {
+                Source::Terminal => app.handle_paste(raw),
+                Source::Osc => app.handle_clipboard(ClipboardEvent::Delivered(
+                    ClipboardPayload::Text(raw.into()),
+                )),
+                Source::Local => app.handle_fetch_result(FetchResult {
+                    session_id: "test-session".into(),
+                    payload: FetchPayload::ClipboardPaste(Ok(PasteOutcome::Text(raw.into()))),
+                }),
+            }
+            draw(&mut app, &mut terminal);
+
+            assert_eq!(
+                app.geometry.composer_rect().height,
+                single_line_height,
+                "{case}"
+            );
+            let (x, y, _) = composer_text(&app);
+            let chip_start = x + 2;
+            let label = format!("[Pasted text #1 +{extra_lines} lines]");
+            let chip_end = chip_start + label.len() as u16;
+            let buffer = terminal.backend().buffer();
+            let drawn_label: String = (chip_start..chip_end)
+                .map(|col| buffer[(col, y)].symbol())
+                .collect();
+            assert_eq!(buffer[(x, y)].symbol(), "前", "{case}");
+            assert_eq!(drawn_label, label, "{case}");
+            assert_eq!(buffer[(chip_end, y)].symbol(), "后", "{case}");
+            assert_eq!(
+                frame_text(buffer).matches("[Pasted text #").count(),
+                1,
+                "{case}"
+            );
+            assert_eq!(
+                terminal.get_cursor_position().unwrap(),
+                Position::new(chip_end, y),
+                "{case}"
+            );
+
+            app.handle_key(key(KeyCode::Char('!')));
+            assert!(
+                !app.drain_intents()
+                    .into_iter()
+                    .any(|intent| matches!(intent, AppIntent::SendMessage { .. })),
+                "{case} sent before Enter"
+            );
+            app.handle_key(key(KeyCode::Enter));
+            let mut sent = app
+                .drain_intents()
+                .into_iter()
+                .filter_map(|intent| match intent {
+                    AppIntent::SendMessage {
+                        content, images, ..
+                    } => Some((content, images)),
+                    _ => None,
+                });
+            let (content, images) = sent.next().unwrap_or_else(|| panic!("{case} did not send"));
+            assert!(sent.next().is_none(), "{case} sent more than once");
+            let expected = format!("前{normalized}!后");
+            assert!(content == expected, "{case} changed the submitted text");
+            assert!(images.is_empty(), "{case}");
+        }
+    }
 }
 
 #[test]
