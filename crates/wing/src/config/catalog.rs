@@ -176,7 +176,7 @@ pub fn interface_catalog() -> SettingNode {
         ),
         (
             "max_popup_rows",
-            "Maximum visible rows in selection popup.",
+            "Maximum visible candidates in a popup. Sessions use two lines each, up to 6 candidates, plus any heading or status line.",
             layout_defaults.max_popup_rows,
         ),
         (

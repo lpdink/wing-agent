@@ -878,8 +878,12 @@ impl App {
                 // 退回一层：光标落回你刚才进来的那一行（往返稳定，不跳顶部）。
                 self.popup.active.reselect(&left);
             }
-            SessionLevelAction::PageDown => self.popup.active.move_page(true),
-            SessionLevelAction::PageUp => self.popup.active.move_page(false),
+            SessionLevelAction::PageDown | SessionLevelAction::PageUp => {
+                self.popup.active.move_page(
+                    action == SessionLevelAction::PageDown,
+                    self.config.layout.max_popup_rows,
+                )
+            }
         }
     }
 

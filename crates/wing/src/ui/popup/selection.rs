@@ -28,11 +28,11 @@ use crate::shared::session_tree::Subs;
 pub use crate::ui::session_row::format_last_active;
 use crate::ui::session_row::{PIN_MARK, PIN_WIDTH, UNTITLED, sub_badges};
 
-/// Maximum rows to show before scrolling (single-line popups).
+/// Default window for single-line popups.
 const MAX_VISIBLE_ROWS: usize = 8;
 
 /// Maximum rich (double-line) rows to show before scrolling (session popup).
-const MAX_VISIBLE_RICH_ROWS: usize = 6;
+pub(super) const MAX_VISIBLE_RICH_ROWS: usize = 6;
 
 /// 左槽的「你在这里」标记（当前会话的祖先链，含自己）。
 ///
@@ -162,8 +162,6 @@ pub struct SelectionState {
     /// 导航侧的意图。
     pub scroll: usize,
     /// Maximum number of items visible at once (scroll window size, in items).
-    /// Single-line popups use [`MAX_VISIBLE_ROWS`]; double-line session popups
-    /// use a smaller value so the rendered line count stays bounded.
     pub max_visible: usize,
 }
 
@@ -199,28 +197,24 @@ impl SelectionState {
         }
     }
 
+    pub(super) fn set_max_visible(&mut self, max_visible: usize) {
+        if self.max_visible != max_visible {
+            self.max_visible = max_visible;
+            self.scroll = self.scroll.min(self.count.saturating_sub(max_visible));
+            self.adjust_scroll();
+        }
+    }
+
     /// Update count and clamp selection.
     pub fn set_count(&mut self, count: usize) {
         self.count = count;
-        if self.selected >= count {
-            self.selected = count.saturating_sub(1);
-        }
-        // Adjust scroll to keep selected visible.
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + self.max_visible {
-            self.scroll = self.selected.saturating_sub(self.max_visible - 1);
-        }
+        self.select(self.selected);
     }
 
     /// Select a specific item (clamped, scroll adjusted to keep it visible).
     pub fn select(&mut self, index: usize) {
         self.selected = index.min(self.count.saturating_sub(1));
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + self.max_visible {
-            self.scroll = self.selected.saturating_sub(self.max_visible - 1);
-        }
+        self.adjust_scroll();
     }
 
     /// Move selection up (wraps to last item at top).
@@ -265,38 +259,41 @@ impl SelectionState {
     fn adjust_scroll(&mut self) {
         if self.selected < self.scroll {
             self.scroll = self.selected;
-        } else if self.selected >= self.scroll + self.max_visible {
+        } else if self.selected.saturating_sub(self.scroll) >= self.max_visible {
             self.scroll = self.selected.saturating_sub(self.max_visible - 1);
         }
     }
 }
 
-/// Calculate the popup height (in terminal lines) for the given rows.
-///
-/// Rich (session) rows occupy two lines each. The height is the sum of the
-/// visible window's row heights, capped by the rows' own window size.
-///
-/// NOTE: assumes uniform row height within a popup (all rich or all plain),
-/// so summing from index 0 is equivalent to summing from any scroll offset.
-pub fn popup_height(rows: &[SelectionRow], max_visible: usize) -> u16 {
-    let visible = rows.len().min(max_visible);
-    rows.iter().take(visible).map(|r| r.height()).sum::<usize>() as u16
+/// Popup height in terminal lines, assuming all candidates have the same row height.
+pub(super) fn popup_height(rows: &[SelectionRow], max_visible: usize) -> usize {
+    let row_height = rows.first().map_or(0, SelectionRow::height);
+    rows.len().min(max_visible) * row_height
 }
 
-/// Default visible-item window for rich (double-line) session popups.
-pub fn rich_max_visible() -> usize {
-    MAX_VISIBLE_RICH_ROWS
+pub(super) fn popup_window(configured: usize, rich: bool) -> usize {
+    let configured = if configured == 0 {
+        MAX_VISIBLE_ROWS
+    } else {
+        configured
+    };
+    let limit = if rich {
+        MAX_VISIBLE_RICH_ROWS
+    } else {
+        usize::from(u16::MAX)
+    };
+    configured.min(limit)
 }
 
 /// 一个高 `height` 的矩形里装得下多少条行（整行装不下就停在它前面）。
 ///
 /// 与 [`popup_height`] 同一条口径（按行高累加、从第 0 条起算），所以「要了多高」
 /// 与「装得下几条」永远是同一份数学。
-fn rows_fitting(rows: &[SelectionRow], height: u16) -> usize {
+fn rows_fitting(rows: &[SelectionRow], height: usize) -> usize {
     let mut used = 0usize;
     for (idx, row) in rows.iter().enumerate() {
         used += row.height();
-        if used > height as usize {
+        if used > height {
             return idx;
         }
     }
@@ -324,7 +321,7 @@ fn visible_window(
         rows.windows(2).all(|w| w[0].height() == w[1].height()),
         "popup rows must share one height"
     );
-    let window = rows_fitting(rows, height).min(state.max_visible);
+    let window = rows_fitting(rows, usize::from(height)).min(state.max_visible);
     if window == 0 {
         return 0..0;
     }
@@ -773,16 +770,33 @@ mod tests {
     }
 
     #[test]
+    fn configured_window_handles_zero_and_extreme_values() {
+        assert_eq!(popup_window(0, false), MAX_VISIBLE_ROWS);
+        assert_eq!(popup_window(0, true), MAX_VISIBLE_RICH_ROWS);
+        assert_eq!(popup_window(usize::MAX, false), usize::from(u16::MAX));
+        assert_eq!(popup_window(usize::MAX, true), MAX_VISIBLE_RICH_ROWS);
+    }
+
+    #[test]
+    fn changing_window_keeps_the_anchor_and_backfills_at_the_end() {
+        let mut state = SelectionState::new_selecting_last(10);
+        assert_eq!((state.selected, state.scroll), (9, 2));
+        state.set_max_visible(2);
+        assert_eq!((state.selected, state.scroll), (9, 8));
+        state.set_max_visible(6);
+        assert_eq!((state.selected, state.scroll), (9, 4));
+        state.set_max_visible(15);
+        assert_eq!((state.selected, state.scroll), (9, 0));
+    }
+
+    #[test]
     fn test_popup_height() {
         let plain = |n: String| plain_row(n, "");
         let rows: Vec<SelectionRow> = (0..3).map(|i| plain(format!("r{i}"))).collect();
         assert_eq!(popup_height(&[], MAX_VISIBLE_ROWS), 0);
         assert_eq!(popup_height(&rows, MAX_VISIBLE_ROWS), 3);
         let many: Vec<SelectionRow> = (0..100).map(|i| plain(format!("r{i}"))).collect();
-        assert_eq!(
-            popup_height(&many, MAX_VISIBLE_ROWS),
-            MAX_VISIBLE_ROWS as u16
-        );
+        assert_eq!(popup_height(&many, MAX_VISIBLE_ROWS), MAX_VISIBLE_ROWS);
     }
 
     #[test]

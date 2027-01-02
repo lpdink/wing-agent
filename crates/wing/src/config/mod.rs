@@ -301,7 +301,7 @@ pub struct ColorsConfig {
 pub struct LayoutConfig {
     /// Maximum input area lines.
     pub max_input_lines: usize,
-    /// Maximum visible rows in selection popup.
+    /// Maximum visible candidates in a selection popup. Zero uses the default.
     pub max_popup_rows: usize,
     /// Maximum tool result output lines.
     pub tool_output_max: usize,
