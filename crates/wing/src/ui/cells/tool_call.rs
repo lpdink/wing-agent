@@ -213,6 +213,8 @@ fn plain_line(text: &str) -> MarkdownLine {
 pub enum ResultStrategy {
     /// Don't render result at all.
     Hidden,
+    /// Show a tool status without displaying the document.
+    Notice(&'static str),
     /// Render result in full (no truncation).
     Full,
     /// Head/tail with ellipsis (current default).
@@ -307,6 +309,10 @@ impl ToolRenderer {
     /// Result display strategy for successful tool calls.
     fn result_strategy(&self, result: &str) -> ResultStrategy {
         match self {
+            // Match only the gateway status prefix from gateway/internal/tools/webfetch.go.
+            Self::WebFetch if result.starts_with("[WebFetch static only: ") => {
+                ResultStrategy::Notice("static only: browser rendering unavailable")
+            }
             Self::Read if result.starts_with("[image: ") => ResultStrategy::Truncated,
             Self::Read | Self::Write | Self::Edit | Self::Glob | Self::Grep | Self::WebFetch => {
                 ResultStrategy::Hidden
@@ -698,6 +704,9 @@ impl ToolCallBlock {
                     ResultStrategy::Hidden => {
                         // No result lines.
                     }
+                    ResultStrategy::Notice(message) => {
+                        lines.push(result_line(message, "  └ ", palette));
+                    }
                     ResultStrategy::Full => {
                         // Render all result lines.
                         for (i, raw) in result.lines().enumerate() {
@@ -1063,9 +1072,17 @@ mod tests {
             json!({"url":"https://example.org","limit":40}),
             "tc-fetch".into(),
         );
-        block.set_result("untrusted page".into(), true);
+        block.set_result(
+            "[WebFetch https://example.org | static only: title]\nuntrusted page".into(),
+            true,
+        );
         let text = lines_text(&block.to_lines(&p(), 10));
         assert!(text.contains("https://example.org"));
+        assert!(!text.contains("static only"));
+        assert!(!text.contains("untrusted page"));
+        block.set_result("[WebFetch static only: browser rendering unavailable | https://example.org]\nuntrusted page".into(), true);
+        let text = lines_text(&block.to_lines(&p(), 10));
+        assert!(text.contains("static only"));
         assert!(!text.contains("untrusted page"));
     }
 

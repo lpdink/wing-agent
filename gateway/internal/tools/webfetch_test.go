@@ -29,6 +29,15 @@ func TestWebFetch(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 }
+
+func TestWebPageStaticNotice(t *testing.T) {
+	doc := webfetch.Document{URL: "https://public.example", Markdown: "Preview", StaticFallback: true}
+	out, err := webPage(doc, 0, 100, nil)
+	if err != nil || !strings.HasPrefix(out.Content, "[WebFetch static only: browser rendering unavailable | "+doc.URL) {
+		t.Fatal(out, err)
+	}
+}
+
 func TestWebPageContinuation(t *testing.T) {
 	limits := &Truncation{TempDir: t.TempDir(), MaxLength: 1000}
 	doc := webfetch.Document{URL: "https://public.example", Markdown: "中文📖\n\nhello\nworld"}

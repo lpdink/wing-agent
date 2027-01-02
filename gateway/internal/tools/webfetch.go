@@ -47,10 +47,12 @@ func webPage(doc webfetch.Document, offset, limit int, limits *Truncation) (Outp
 		limit = min(limit, limits.MaxLength)
 	}
 	var header strings.Builder
-	fmt.Fprintf(&header, "[WebFetch %s", doc.URL)
+	header.WriteString("[WebFetch ")
+	// The TUI matches the leading status before any page text (ui/cells/tool_call.rs).
 	if doc.StaticFallback {
-		header.WriteString(" | static only: browser rendering unavailable")
+		header.WriteString("static only: browser rendering unavailable | ")
 	}
+	header.WriteString(doc.URL)
 	if doc.Title != "" {
 		fmt.Fprintf(&header, " | %.240s", doc.Title)
 	}
