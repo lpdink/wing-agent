@@ -98,7 +98,7 @@ async fn run_inner(
             resolved_session_id: &resolved,
         });
     } else if let Some(selector) = why {
-        print!("{}", format_why(&report, selector)?);
+        print!("{}", format_why(&report, selector, &resolved, limit)?);
     } else {
         print!("{}", format_report(&report, &resolved, &palette, &out));
     }
@@ -365,9 +365,15 @@ fn parse_selector(raw: &str) -> WhySelector<'_> {
 }
 
 /// 渲染一条分叉的展开视图（第一行带头部，其后是逐字面对照）。
-fn format_why(report: &CacheReportResponse, raw: &str) -> Result<String> {
+fn format_why(
+    report: &CacheReportResponse,
+    raw: &str,
+    session_id: &str,
+    limit: u32,
+) -> Result<String> {
     let forks = human_forks(&report.forks);
-    let (ordinal, fork) = select_fork(&forks, raw)?;
+    let (ordinal, fork) = select_fork(&forks, raw)
+        .map_err(|error| anyhow::anyhow!("session {session_id:?} (--limit {limit}): {error}"))?;
     let detail = &fork.detail;
 
     // 参照那次调用的段数：契约里 `segments_affected = len(C) - k`，
@@ -399,6 +405,7 @@ fn format_why(report: &CacheReportResponse, raw: &str) -> Result<String> {
         header_field(Some(fork.kind.as_str())),
     ));
     let mut fields = vec![
+        ("session", format!("{session_id:?}")),
         ("segment", format!("{} / {total_segments}", fork.index)),
         ("sha", sha),
         (
@@ -469,8 +476,10 @@ fn select_fork<'a>(forks: &[&'a CacheFork], raw: &str) -> Result<(usize, &'a Cac
             };
             match hits.as_slice() {
                 [] => anyhow::bail!(
-                    "no fork matches --why {needle} (the table lists {} fork(s); \
-                     `wing cache --json` shows the raw timestamps of every fork)",
+                    "no fork matches --why {needle} (the table lists {} fork(s)). \
+                     To see the raw timestamps in this window, pass this session ID (shown quoted \
+                     and escaped) and the shown --limit to `wing cache`, replacing --why and its \
+                     value with --json",
                     forks.len()
                 ),
                 [index] => Ok((index + 1, forks[*index])),
@@ -670,9 +679,12 @@ mod tests {
         assert!(text.contains("~ history:9f3a4b2c"), "{text}");
 
         // `--why` 的序位同样只数用户看到的行：第 2 行仍是 compact 那条。
-        let why = format_why(&report, "2").unwrap();
+        let why = format_why(&report, "2", "cache-demo", DEFAULT_LIMIT).unwrap();
         assert!(why.contains("~ history:"), "{why}");
-        assert!(format_why(&report, "3").is_err(), "脏行不占序位");
+        assert!(
+            format_why(&report, "3", "cache-demo", DEFAULT_LIMIT).is_err(),
+            "脏行不占序位"
+        );
     }
 
     /// 全部被过滤时说实话：是「没有可行动的」，不是「账本说没分叉」。
@@ -801,7 +813,7 @@ mod tests {
     /// tokens_lost 全在（契约的逐项）。
     #[test]
     fn why_expands_one_fork_with_its_segment_comparison() {
-        let text = format_why(&report(), "1").unwrap();
+        let text = format_why(&report(), "1", "cache-demo", DEFAULT_LIMIT).unwrap();
         assert!(text.starts_with("FORK  #1  + skills:pdf-tools"), "{text}");
         // 3 / (3 + 12) —— 参照那次调用的第 3 段 / 共 15 段。
         assert!(text.contains("3 / 15"), "{text}");
@@ -828,7 +840,7 @@ mod tests {
     fn why_omits_the_reference_row_for_missing_ref_ts() {
         let mut report = report();
         report.forks[0].detail.ref_ts = None;
-        let text = format_why(&report, "1").unwrap();
+        let text = format_why(&report, "1", "cache-demo", DEFAULT_LIMIT).unwrap();
         assert!(
             !text.contains("\n  ref "),
             "null 的 ref 不该占一行：\n{text}"
@@ -841,26 +853,37 @@ mod tests {
     #[test]
     fn why_accepts_the_when_column_and_timestamp_prefixes() {
         // 表格里拷贝出来的 WHEN 列。
-        let by_when = format_why(&report(), "10-18 14:58:03").unwrap();
+        let by_when = format_why(&report(), "10-18 14:58:03", "cache-demo", DEFAULT_LIMIT).unwrap();
         assert!(by_when.contains("~ history:"), "{by_when}");
         // `ts` 前缀（唯一）。
-        let by_prefix = format_why(&report(), "2026-10-18T14:58").unwrap();
+        let by_prefix =
+            format_why(&report(), "2026-10-18T14:58", "cache-demo", DEFAULT_LIMIT).unwrap();
         assert!(by_prefix.contains("~ history:"), "{by_prefix}");
         // 原始 `ts` 全量。
-        let by_ts = format_why(&report(), "2026-10-18T14:58:03.900").unwrap();
+        let by_ts = format_why(
+            &report(),
+            "2026-10-18T14:58:03.900",
+            "cache-demo",
+            DEFAULT_LIMIT,
+        )
+        .unwrap();
         assert!(by_ts.contains("FORK  #2"), "{by_ts}");
     }
 
     #[test]
     fn why_rejects_out_of_range_and_unknown_selectors() {
-        let out_of_range = format_why(&report(), "3").unwrap_err().to_string();
+        let out_of_range = format_why(&report(), "3", "cache-demo", DEFAULT_LIMIT)
+            .unwrap_err()
+            .to_string();
         assert!(
             out_of_range.contains("out of range") && out_of_range.contains("2 fork(s)"),
             "{out_of_range}"
         );
         // 0 不是合法行序（1-based：不替用户猜"那就是第一条"）。
-        assert!(format_why(&report(), "0").is_err());
-        let unknown = format_why(&report(), "10-19").unwrap_err().to_string();
+        assert!(format_why(&report(), "0", "cache-demo", DEFAULT_LIMIT).is_err());
+        let unknown = format_why(&report(), "10-19", "cache-demo", DEFAULT_LIMIT)
+            .unwrap_err()
+            .to_string();
         assert!(unknown.contains("no fork matches"), "{unknown}");
     }
 
@@ -869,7 +892,7 @@ mod tests {
     fn why_refuses_to_guess_between_two_matches() {
         let mut report = report();
         report.forks[1].ts = "2026-10-18T15:41:02.999".into();
-        let err = format_why(&report, "2026-10-18T15:41")
+        let err = format_why(&report, "2026-10-18T15:41", "cache-demo", DEFAULT_LIMIT)
             .unwrap_err()
             .to_string();
         assert!(err.contains("ambiguous"), "{err}");
@@ -882,7 +905,7 @@ mod tests {
         report
             .forks
             .insert(0, fork_by("insert", 1, "tools:Bash", "cold", None));
-        let text = format_why(&report, "1").unwrap();
+        let text = format_why(&report, "1", "cache-demo", DEFAULT_LIMIT).unwrap();
         assert!(
             text.contains("+ skills:pdf-tools"),
             "第 1 行是用户看到的第一条：\n{text}"
