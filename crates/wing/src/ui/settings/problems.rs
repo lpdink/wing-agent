@@ -147,18 +147,10 @@ fn entry_lines(
         },
         None => format!("这个问题无法定位到单个字段，请检查文件：{config_path}"),
     };
-    let detail_width = width.saturating_sub(indent);
-    for (row_index, row) in wrap_rows(&detail, detail_width, MAX_DETAIL_ROWS)
-        .into_iter()
-        .enumerate()
-    {
-        let pad = if row_index == 0 {
-            " ".repeat(indent)
-        } else {
-            " ".repeat(indent + 2)
-        };
+    let pad = " ".repeat(indent);
+    for row in wrap_rows(&detail, message_width, MAX_DETAIL_ROWS) {
         lines.push(clamp_line(
-            Line::from(vec![Span::raw(pad), Span::styled(row, dim)]),
+            Line::from(vec![Span::raw(pad.clone()), Span::styled(row, dim)]),
             width,
         ));
     }
@@ -203,8 +195,17 @@ fn visible_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::settings::test_support as fx;
-    use wing_api_client::models::SettingProblem;
+    use crate::shared::panels::settings::{SaveOutcome, View};
+    use crate::ui::settings::{self, SettingsCatalogs, SettingsOverlay, test_support as fx};
+    use crossterm::event::KeyCode;
+    use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+    use unicode_width::UnicodeWidthStr;
+    use wing_api_client::models::{SettingProblem, SettingsSetResponse};
+
+    const CONFIG_PATH: &str =
+        "/tmp/fixture/abcdefghijklmnopqrstuvwxyz0123456789AB/core/config.yaml";
+    const FIELD_PATH: &str = "providers[0].models[0].keep_recent_tokens";
+    const HINT: &str = "把 keep_recent_tokens 调小（压缩保留区必须小于上下文窗口）";
 
     fn palette() -> ThemePalette {
         ThemePalette::default()
@@ -330,6 +331,147 @@ mod tests {
         for height in [2usize, 4] {
             let lines = problem_lines(&panel, &palette(), 40, height);
             assert!(lines.len() <= height, "height {height}: {}", lines.len());
+        }
+    }
+
+    #[test]
+    fn wrapped_details_survive_in_session_frames() {
+        let gateway = fx::root(vec![fx::str_field("fixture")]);
+        let mut schema = fx::schema(&gateway);
+        schema.config_path = CONFIG_PATH.into();
+        let cases = [
+            (
+                problem(None, "invalid_value", "P1", None),
+                format!("这个问题无法定位到单个字段，请检查文件：{CONFIG_PATH}"),
+            ),
+            (
+                problem(Some(FIELD_PATH), "invalid_value", "P1", Some(HINT)),
+                format!("路径 {FIELD_PATH} · {HINT}"),
+            ),
+        ];
+        for (issue, detail) in cases {
+            for count in [1usize, 10, 100] {
+                let mut problems: Vec<_> = (1..count)
+                    .map(|n| {
+                        problem(
+                            Some(&format!("fixture[{n}]")),
+                            "missing_required",
+                            "Filler",
+                            None,
+                        )
+                    })
+                    .collect();
+                problems.push(issue.clone());
+                for rejected_save in [false, true] {
+                    let mut state = fx::state(serde_json::json!({}));
+                    if !rejected_save {
+                        state.problems.clone_from(&problems);
+                    }
+                    let mut panel = SettingsPanel::new(&schema, state, None, View::Tree);
+                    assert_eq!(panel.view(), View::Tree);
+                    if rejected_save {
+                        fx::press(&mut panel, KeyCode::Right);
+                        panel.apply_save(SaveOutcome {
+                            gateway: Some(SettingsSetResponse {
+                                ok: false,
+                                fingerprint: "fixture".into(),
+                                problems: problems.clone(),
+                                changed: vec![],
+                                restart_required: vec![],
+                                reload: None,
+                                setup_mode_exited: false,
+                                backup_path: None,
+                                warnings: vec![],
+                            }),
+                            interface_ok: None,
+                        });
+                    } else {
+                        fx::press(&mut panel, KeyCode::Char('p'));
+                    }
+                    assert_eq!(panel.view(), View::Problems);
+                    assert_eq!(panel.problems().len(), count);
+                    fx::press(&mut panel, KeyCode::End);
+                    let selected_title = format!("❯ {count}  P1");
+                    let prefix = " ".repeat(4 + count.to_string().len());
+                    for (width, height) in [(80, 24), (120, 40), (80, 9), (80, 24)] {
+                        let terminal = Rect::new(0, 0, width, height);
+                        let card = settings::card_area(terminal);
+                        panel.set_anchors_visible(settings::has_anchor_column(&panel, card));
+                        let items = settings::regions_for(&panel, card).unwrap().items.unwrap();
+                        let mut buf = Buffer::empty(terminal);
+                        SettingsOverlay::new(
+                            &panel,
+                            SettingsCatalogs::new(&gateway, None),
+                            &palette(),
+                        )
+                        .render(card, &mut buf);
+                        let rows: Vec<_> = (items.y..items.bottom())
+                            .map(|y| {
+                                let mut row = String::new();
+                                let mut x = items.x;
+                                while x < items.right() {
+                                    let symbol = buf[(x, y)].symbol();
+                                    row.push_str(symbol);
+                                    x += symbol.width().max(1) as u16;
+                                }
+                                assert!(row.width() <= usize::from(items.width));
+                                row.trim_end().to_owned()
+                            })
+                            .collect();
+                        let label = (issue.path.as_deref(), count, rejected_save, width, height);
+                        let cursor = rows.iter().position(|row| row.starts_with('❯')).unwrap();
+                        assert_eq!(rows[cursor], selected_title, "{label:?}");
+                        let mut expected =
+                            wrap_rows(&detail, usize::from(items.width) - prefix.len(), 3);
+                        let list_height = rows.len() - usize::from(rows.len() >= 3);
+                        expected.truncate(list_height - cursor - 1);
+                        let actual: Vec<_> = rows[cursor + 1..list_height]
+                            .iter()
+                            .take_while(|row| row.starts_with(&prefix))
+                            .map(|row| row.strip_prefix(&prefix).unwrap())
+                            .collect();
+                        assert_eq!(actual, expected, "{label:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn details_without_hints_fit_narrow_entries() {
+        let (_, panel) = fx::panel_from_problems(vec![problem(
+            Some("字段.field"),
+            "invalid_value",
+            "P1",
+            None,
+        )]);
+        let problem = &panel.problems()[0];
+        for width in 0..=20 {
+            let rows = texts(&entry_lines(
+                0,
+                1,
+                problem,
+                CONFIG_PATH,
+                true,
+                &palette(),
+                width,
+            ));
+            assert!(rows.len() <= 4, "{width}: {rows:?}");
+            assert!(
+                rows.iter().all(|row| row.width() <= width),
+                "{width}: {rows:?}"
+            );
+            if width > 0 {
+                assert!(rows[0].starts_with('❯'), "{width}: {rows:?}");
+            }
+            if width >= 7 {
+                let expected = wrap_rows("路径 字段.field", width - 5, 3);
+                let actual: Vec<_> = rows[1..]
+                    .iter()
+                    .map(|row| row.strip_prefix("     ").unwrap())
+                    .collect();
+                assert_eq!(actual, expected, "{width}");
+            }
         }
     }
 }
