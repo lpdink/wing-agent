@@ -661,6 +661,30 @@ async fn run_resident_loop(
 async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
     let start_time = Instant::now();
 
+    let workspace = if args.resume.is_some() {
+        None
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|err| err.to_string())
+            .and_then(|path| {
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|_| "path is not valid UTF-8".to_owned())
+            })
+            .map_err(|reason| {
+                let resume_hint = if args.session_id.is_some() {
+                    " --session-id may create a session. If you only need to restore an existing session, use -r."
+                } else {
+                    ""
+                };
+                anyhow::anyhow!(
+                    "Cannot determine current working directory: {reason}. No gateway was contacted. \
+                     Switch to a readable directory with a valid UTF-8 path.{resume_hint}"
+                )
+            })?;
+        Some(cwd)
+    };
+
     let (host, port) = crate::cmd::common::ensure_gateway().await?;
     tracing::info!("stdio mode: gateway at ws://{host}:{port}/ws");
     let HeadlessGateway {
@@ -702,10 +726,6 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         eprintln!("session_id: {}", resp.session_id);
         resp.session_id
     } else {
-        let workspace = std::env::current_dir()
-            .ok()
-            .map(|p| p.to_string_lossy().to_string());
-
         let create_req = CreateSessionRequest {
             template_name: args.agent.clone(),
             workspace,
