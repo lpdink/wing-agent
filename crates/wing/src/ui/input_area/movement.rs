@@ -68,15 +68,20 @@ impl InputArea {
         text_width: usize,
     ) {
         let row = vis_rows[target];
-        let point = model::column_point(
-            &self.lines[row.logical_line],
-            &self.chips,
-            &row,
-            desired,
-            text_width,
-        );
+        let line = &self.lines[row.logical_line];
+        let point = model::column_point(line, &self.chips, &row, desired, text_width).point;
+        let col = if point == row.char_end
+            && vis_rows
+                .get(target + 1)
+                .is_some_and(|next| next.logical_line == row.logical_line)
+        {
+            // The continuation owns the wrap boundary, so stay on the last editing unit of this row.
+            model::unit_start_before(line, &self.chips, point).max(row.char_start)
+        } else {
+            point
+        };
         self.cursor_row = row.logical_line;
-        self.cursor_col = point.point.min(self.current_line_len());
+        self.cursor_col = col.min(self.current_line_len());
         self.desired_col = Some(desired);
     }
 
@@ -122,5 +127,121 @@ impl InputArea {
         self.clear_desired_col();
         self.cursor_row = self.lines.len() - 1;
         self.cursor_col = self.current_line_len();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn press(input: &mut InputArea, chrome: Chrome, code: KeyCode) {
+        input.handle_key(KeyEvent::new(code, KeyModifiers::NONE), chrome);
+    }
+
+    #[test]
+    fn up_stays_on_the_target_soft_wrapped_row() {
+        for width in 6..=96 {
+            let chrome = Chrome::for_width(width + 6);
+            let width = usize::from(width);
+            let mut input = InputArea::new("");
+            for len in [2 * width, 2 * width - 1] {
+                input.set_text(&"a".repeat(len));
+                let rows = input.visual_rows(chrome);
+                assert_eq!(input.visual_cursor(&rows), (1, len - width));
+                for _ in 0..2 {
+                    press(&mut input, chrome, KeyCode::Up);
+                    assert_eq!(
+                        input.visual_cursor(&rows),
+                        (0, width - 1),
+                        "width {width}, draft length {len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn down_visits_the_first_row_of_the_next_wrapped_line() {
+        for width in 6..=96 {
+            let chrome = Chrome::for_width(width + 6);
+            let width = usize::from(width);
+            let mut input = InputArea::new("");
+            input.set_text(&format!("{}\n{}", "a".repeat(width), "b".repeat(width + 1)));
+            press(&mut input, chrome, KeyCode::Up);
+            press(&mut input, chrome, KeyCode::Up);
+            press(&mut input, chrome, KeyCode::End);
+            let rows = input.visual_rows(chrome);
+            assert_eq!(input.visual_cursor(&rows), (0, width));
+            for expected in [(1, width - 1), (2, 1), (2, 1)] {
+                press(&mut input, chrome, KeyCode::Down);
+                assert_eq!(input.visual_cursor(&rows), expected, "width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_movement_keeps_the_desired_column_across_full_rows() {
+        let mut input = InputArea::new("");
+        input.set_text("aaaaaabbbbbbcccccc");
+        let chrome = Chrome::for_width(12);
+        let rows = input.visual_rows(chrome);
+        for (key, expected) in [
+            (KeyCode::Up, (1, 5)),
+            (KeyCode::Up, (0, 5)),
+            (KeyCode::Down, (1, 5)),
+            (KeyCode::Down, (2, 6)),
+        ] {
+            press(&mut input, chrome, key);
+            assert_eq!(input.visual_cursor(&rows), expected);
+        }
+    }
+
+    #[test]
+    fn up_reaches_the_row_before_a_wide_character_wrap() {
+        let mut input = InputArea::new("");
+        input.set_text("aaaaa界bbbb");
+        let chrome = Chrome::for_width(12);
+        let rows = input.visual_rows(chrome);
+        assert_eq!(input.visual_cursor(&rows), (1, 5));
+        press(&mut input, chrome, KeyCode::Up);
+        assert_eq!(input.visual_cursor(&rows), (0, 4));
+        press(&mut input, chrome, KeyCode::Down);
+        assert_eq!(input.visual_cursor(&rows), (1, 5));
+    }
+
+    #[test]
+    fn vertical_movement_reaches_empty_rows_and_hard_line_ends() {
+        let mut input = InputArea::new("");
+        input.set_text("abcdef\n\nuvwxyz");
+        let chrome = Chrome::for_width(12);
+        let rows = input.visual_rows(chrome);
+        for (key, expected) in [
+            (KeyCode::Up, (1, 0)),
+            (KeyCode::Up, (0, 6)),
+            (KeyCode::Down, (1, 0)),
+            (KeyCode::Down, (2, 6)),
+        ] {
+            press(&mut input, chrome, key);
+            assert_eq!(input.visual_cursor(&rows), expected);
+        }
+    }
+
+    #[test]
+    fn up_lands_at_the_start_of_a_chip_that_fills_its_row() {
+        let mut input = InputArea::new("");
+        let paste = "1\n2\n3\n4";
+        input.insert_str(paste);
+        let label_width = input.text().len();
+        let tail = "a".repeat(label_width);
+        input.insert_literal(&tail);
+        let chrome = Chrome::for_width(label_width as u16 + 6);
+        let rows = input.visual_rows(chrome);
+        assert_eq!(input.visual_cursor(&rows), (1, label_width));
+        press(&mut input, chrome, KeyCode::Up);
+        assert_eq!(input.visual_cursor(&rows), (0, 0));
+        press(&mut input, chrome, KeyCode::Down);
+        assert_eq!(input.visual_cursor(&rows), (1, label_width));
+        assert_eq!(input.expand_and_get_text(), format!("{paste}{tail}"));
     }
 }
