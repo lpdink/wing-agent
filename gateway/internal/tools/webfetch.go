@@ -48,6 +48,7 @@ func webPage(doc webfetch.Document, offset, limit int, limits *Truncation) (Outp
 	}
 	var header strings.Builder
 	header.WriteString("[WebFetch ")
+	// The TUI matches the leading status before any page text (ui/cells/tool_call.rs).
 	if doc.StaticFallback {
 		header.WriteString("static only: browser rendering unavailable | ")
 	}

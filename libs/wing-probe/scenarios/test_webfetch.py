@@ -127,7 +127,8 @@ async def test_webfetch_mobile_shares(tmp_path: Path) -> None:
         if request.path == "/discovery/item/123":
             html = (
                 '<img id="normal_note_first_img" src="/photo.jpg">'
-                '<div class="author-desc">图文笔记</div><script></script>'
+                '<div class="author-desc"><div class="author-desc-content">'
+                "图文笔记</div></div><script></script>"
             )
         elif request.path == "/s/post":
             html = (

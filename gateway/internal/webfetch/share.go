@@ -53,15 +53,16 @@ func shareVerification(u *url.URL, title, md string) bool {
 	return xhsNote(u) && title == "安全限制" && strings.Contains(strings.ToLower(md), "switch to a secure network and retry")
 }
 
-// Only skip rendering if both the original photo and its caption survived
-// cleanup in the selected reading area. A cover alone may precede hydration.
+// Mobile /discovery/item sample (2027-01-02): .note-image-box > img#normal_note_first_img
+// and .author-desc-wrapper > .author-desc > .author-desc-content (caption and topics).
+// Require both in the cleaned reading area. A cover alone may precede hydration.
 func hasPhotoCaption(root, firstImage *html.Node) bool {
 	var image, caption bool
 	for n := range root.Descendants() {
 		if n == firstImage {
 			image = true
 		}
-		if !caption && n.DataAtom == atom.Div && dom.HasClass(n, "author-desc") {
+		if !caption && n.DataAtom == atom.Div && dom.HasClass(n, "author-desc-content") && dom.HasClass(n.Parent, "author-desc") {
 			caption = strings.TrimSpace(dom.CollectText(n)) != ""
 		}
 		if image && caption {

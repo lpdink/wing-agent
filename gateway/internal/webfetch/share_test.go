@@ -22,6 +22,9 @@ func TestShareRedirects(t *testing.T) {
 	}
 	calls := 0
 	transport := fixture(func(w http.ResponseWriter, r *http.Request) {
+		if calls >= len(steps) {
+			t.Fatalf("unexpected request %d to %s", calls+1, r.URL)
+		}
 		step := steps[calls]
 		ua := r.UserAgent()
 		if r.URL.String() != step.url || strings.Contains(ua, "Mobile") != step.mobile || !strings.Contains(ua, "Wing-WebFetch/") || r.Referer() != "" {
@@ -97,12 +100,17 @@ func TestShareVerificationTemplatesAreSiteSpecific(t *testing.T) {
 func TestSharePhotoNeedsVisibleCaption(t *testing.T) {
 	u, _ := url.Parse("https://www.xiaohongshu.com/discovery/item/123")
 	const image = `<img id="normal_note_first_img" src="/cover.jpg">`
-	const caption = `<div class="author-desc">Caption</div>`
+	const caption = `<div class="author-desc"><div class="author-desc-content">Caption</div></div>`
+	if doc, retry, err := get(t.Context(), u, response(200, "text/html", image+caption+`<script></script>`)); err != nil || retry || !strings.Contains(doc.Markdown, "Caption") {
+		t.Fatalf("complete static note: %+v retry=%t %v", doc, retry, err)
+	}
 	if doc, err := extract(image+caption, nil); err != nil || doc.photoNote {
 		t.Fatalf("treated unscoped markup as a note: %+v %v", doc, err)
 	}
 	for _, body := range []string{
 		image,
+		image + `<div class="author-desc">Author profile</div>`,
+		image + `<div class="author-desc-content">Unrelated description</div>`,
 		image + `<div hidden>` + caption + `</div>`,
 		`<img src="/banner.jpg"><script>const template = '` + image + `';</script>` + caption,
 		image + `<main>` + caption + `</main>`,

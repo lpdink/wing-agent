@@ -309,6 +309,7 @@ impl ToolRenderer {
     /// Result display strategy for successful tool calls.
     fn result_strategy(&self, result: &str) -> ResultStrategy {
         match self {
+            // Match only the gateway status prefix from gateway/internal/tools/webfetch.go.
             Self::WebFetch if result.starts_with("[WebFetch static only: ") => {
                 ResultStrategy::Notice("static only: browser rendering unavailable")
             }
