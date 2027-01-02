@@ -1,9 +1,33 @@
 //! Core editing operations for InputArea.
 
 use super::InputArea;
-use super::model;
+use super::model::{self, Segment};
 
 impl InputArea {
+    /// Replace text after the projected line's leading whitespace if both are in its first literal segment.
+    pub(crate) fn replace_leading_text(
+        &mut self,
+        row: usize,
+        prefix: &str,
+        expected: &str,
+        replacement: &str,
+    ) -> bool {
+        let Some(Segment::Text(text)) = self.lines.get_mut(row).and_then(|line| line.first_mut())
+        else {
+            return false;
+        };
+        if !prefix.trim().is_empty()
+            || !text
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.starts_with(expected))
+        {
+            return false;
+        }
+        text.replace_range(prefix.len()..prefix.len() + expected.len(), replacement);
+        self.move_draft_end();
+        true
+    }
+
     /// Insert a character at the current cursor position.
     pub(crate) fn insert_char(&mut self, c: char) {
         self.clear_desired_col();

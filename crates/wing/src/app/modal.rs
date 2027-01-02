@@ -751,28 +751,61 @@ impl App {
         // reading history (e.g. item 456 of a review) while typing.
     }
 
-    /// Handle popup navigation keys. Returns `true` if the key was consumed.
+    /// Navigate, complete, or confirm the popup selection and report whether it consumed the key.
     fn handle_popup_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::KeyCode;
+
         if !self.popup.active.is_active() || !self.popup.active.has_items() {
             return false;
         }
+        let submit = key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'));
+        if (key.code == KeyCode::Tab || submit)
+            && let ActivePopup::Command {
+                rows,
+                state,
+                filter,
+            } = &self.popup.active
+            && self.popup.active.should_submit()
+            && let Some(row) = rows.get(state.selected)
+            && !is_must_select_command(&row.name)
+            && frontend_command(&row.name).is_some_and(|route| route.takes_args)
+        {
+            let draft = self.input.text();
+            let leading = &draft[..draft.len() - draft.trim_start().len()];
+            // Only the last piece of leading whitespace is on the command's line.
+            let mut whitespace = leading.rsplit('\n');
+            let prefix = whitespace.next().expect("split yields at least one piece");
+            let line = whitespace.count();
+            let replaced = parse_slash_input(&draft).is_some_and(|(typed, _)| {
+                typed.strip_prefix('/') == Some(filter.as_str())
+                    && self
+                        .input
+                        .replace_leading_text(line, prefix, typed, &row.name)
+            });
+            self.update_popup_from_input();
+            if replaced && submit {
+                self.handle_composer_key(key);
+            }
+            return true;
+        }
         match key.code {
-            crossterm::event::KeyCode::Up => {
+            KeyCode::Up => {
                 self.popup.active.move_up();
                 true
             }
-            crossterm::event::KeyCode::Down => {
+            KeyCode::Down => {
                 self.popup.active.move_down();
                 true
             }
-            crossterm::event::KeyCode::Tab => {
+            KeyCode::Tab => {
                 if let Some(completion) = self.popup.active.completion_text() {
                     self.input.set_text(&completion);
                     self.update_popup_from_input();
                 }
                 true
             }
-            crossterm::event::KeyCode::Enter => {
+            KeyCode::Enter => {
                 if self.popup.active.should_submit() {
                     if self.pending_session_snapshot.is_some()
                         && self

@@ -7,6 +7,7 @@
 mod aside;
 mod clipboard;
 mod commands;
+mod completion;
 mod composer;
 mod core;
 mod frame;
