@@ -348,15 +348,33 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         )
         .await
     {
-        // The prompt never went out: drop the registration instead of leaving a trigger for a later completion
-        // nobody asked about. Only our own row: a registration that merely *refreshed* an existing subscription
-        // (`created == false`) belongs to whoever set it up (e.g. `wing watch --times N -p "..."`).
-        if let Some(registered) = notify.as_ref().filter(|_| created_by_us)
-            && let Err(cancel_error) = http.cancel_wake(registered.id).await
-        {
-            tracing::warn!("failed to cancel wake #{}: {cancel_error}", registered.id);
+        let rejected = send_was_not_accepted(&e);
+        let cause = dispatch_error_reason(e);
+        if rejected {
+            if let Some(registered) = notify.as_ref().filter(|_| created_by_us)
+                && let Err(cancel_error) = http.cancel_wake(registered.id).await
+            {
+                let reason = dispatch_error_reason(cancel_error);
+                let warning = format!("failed to cancel wake #{}: {reason}", registered.id);
+                tracing::warn!("{warning}");
+                return Err(anyhow::anyhow!("Failed to send prompt: {cause}\n{warning}"));
+            }
+            return Err(anyhow::anyhow!("Failed to send prompt: {cause}"));
         }
-        return Err(anyhow::anyhow!("Failed to send prompt: {e}"));
+
+        let mut message = format!(
+            "Failed to send prompt: delivery outcome unknown for session {session_id}. {cause}\n\
+             Check this session ID with `wing info` or `wing tail` before retrying."
+        );
+        if let Some(registered) = &notify {
+            use std::fmt::Write;
+            let _ = write!(
+                message,
+                " This command did not cancel wake #{}. Check it with `wing watch --list --all --json`.",
+                registered.id
+            );
+        }
+        return Err(anyhow::anyhow!(message));
     }
 
     // 4. Fetch session info for model/tools/tags display (resulting state — on `-r` this includes tags the
@@ -416,6 +434,56 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         notify,
         notify_off,
     })
+}
+
+fn send_was_not_accepted(error: &ApiClientError) -> bool {
+    match error {
+        ApiClientError::Transport(error) => error.is_builder(),
+        // These /api/session/send errors reject the request before delivery.
+        ApiClientError::Api {
+            status: 400 | 404 | 409 | 422,
+            ..
+        } => true,
+        ApiClientError::Api {
+            status,
+            body: Some(body),
+            ..
+        } if matches!(status, 401 | 403) => {
+            matches!(
+                (*status, body.error.as_str()),
+                (401, "unauthorized") | (403, "forbidden")
+            )
+        }
+        _ => error.is_setup_mode(),
+    }
+}
+
+fn dispatch_error_reason(error: ApiClientError) -> String {
+    // A gateway error body or redirect URL can contain the original prompt.
+    match error {
+        ApiClientError::Api { status, .. } => {
+            let reason = match status {
+                400 => "bad request",
+                401 => "unauthorized",
+                403 => "forbidden",
+                404 => "not found",
+                408 => "request timeout",
+                409 => "conflict",
+                422 => "validation error",
+                500 => "internal server error",
+                503 if error.is_setup_mode() => "gateway is in setup mode",
+                503 => "service unavailable",
+                504 => "gateway timeout",
+                _ => return format!("API error ({status})"),
+            };
+            format!("API error ({status}): {reason}")
+        }
+        ApiClientError::Transport(error) if error.is_timeout() => "HTTP request timed out".into(),
+        ApiClientError::Transport(error) => format!("HTTP request failed: {}", error.without_url()),
+        ApiClientError::Deserialize(_) => "failed to deserialize response".into(),
+        ApiClientError::Connection(_) => "connection error".into(),
+        error => error.to_string(),
+    }
 }
 
 /// 注册唤醒登记（失败只回错误，由调用方降级为警告）。
@@ -512,6 +580,42 @@ fn print_text(output: &RunOutput) {
 mod tests {
     use super::*;
     use wing_api_client::models::ErrorResponse;
+
+    #[tokio::test]
+    async fn send_request_construction_failure_is_definitive() {
+        let client = GatewayApiClient::new("not an absolute URL", None).unwrap();
+        let error = client
+            .send_message("session", "test", None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, ApiClientError::Transport(error) if error.is_builder()));
+        assert!(send_was_not_accepted(&error));
+    }
+
+    #[test]
+    fn send_rejection_requires_a_defined_status_or_setup_error() {
+        for (status, rejected) in [
+            (302, false),
+            (400, true),
+            (401, false),
+            (403, false),
+            (404, true),
+            (408, false),
+            (409, true),
+            (422, true),
+            (429, false),
+            (500, false),
+            (503, false),
+            (504, false),
+        ] {
+            let error = ApiClientError::Api {
+                status,
+                detail: String::new(),
+                body: None,
+            };
+            assert_eq!(send_was_not_accepted(&error), rejected, "HTTP {status}");
+        }
+    }
 
     /// `-r` + 创建期旗标（`--agent` / `--title`）：给了必须有话说，且每条都指到
     /// 可行动的改写路径（静默忽略是明令禁止的形状）。
