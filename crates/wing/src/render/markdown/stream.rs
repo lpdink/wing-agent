@@ -60,10 +60,10 @@
 //! identically: highlight, gutter, borders. The cell compose is what recolors
 //! reasoning prose (`thinking_segment_style`); math keeps its own color.
 
+use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use syntect::easy::HighlightLines;
-use unicode_width::UnicodeWidthChar;
 
 use super::images::{
     ImageAnchor, ImageOpts, ImageSpan, cover_span, image_side_channel, row_is_cover_row,
@@ -2279,11 +2279,8 @@ fn hard_wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>
 
 /// [`hard_wrap_lines`] keeping the side channels aligned with the output rows.
 ///
-/// A line that fits keeps its spans unchanged (the common case — prose is pre-wrapped
-/// upstream, so links are not split here). A line that has to be split loses its
-/// spans: the split re-flows the text at arbitrary character boundaries, and guessing
-/// where a link's text landed would risk pointing a click at the wrong target — the
-/// link simply stays inactive on those rows.
+/// Lines that fit keep their text and link spans. Overwide rows lose their link
+/// spans during reflow because the old columns may point to the wrong text.
 ///
 /// `images` carries an image anchor **on its caption row** so the anchor follows its
 /// line through the split: the returned vector is index-aligned with the output rows,
@@ -2309,54 +2306,101 @@ fn hard_wrap_lines_with_links(
     let mut out_links = Vec::with_capacity(lines.len());
     let mut out_images = Vec::with_capacity(lines.len());
     for ((line, line_links), line_image) in lines.into_iter().zip(links).zip(images) {
-        if line_width(&line) <= width {
+        if fits_hard_wrap_width(&line, width) {
             out.push(line);
             out_links.push(line_links);
             out_images.push(line_image);
             continue;
         }
-        let mut cur: Vec<Span<'static>> = Vec::new();
-        let mut cur_w = 0usize;
-        for span in line.spans {
-            let mut chunk = String::new();
-            // After a break, consume the run of spaces that caused it
-            // (break-at-space semantics) — but never strip a line's own
-            // leading indent, which is meaningful in code blocks.
-            let mut skipping_spaces = false;
-            for ch in span.content.chars() {
-                let cw = ch.width().unwrap_or(0);
-                if cur_w + cw > width && cur_w > 0 {
-                    if !chunk.is_empty() {
-                        cur.push(Span::styled(std::mem::take(&mut chunk), span.style));
-                    }
-                    out.push(Line::from(std::mem::take(&mut cur)));
-                    out_links.push(Vec::new());
-                    out_images.push(None);
-                    cur_w = 0;
-                    skipping_spaces = true;
-                }
-                if skipping_spaces {
-                    if ch == ' ' {
-                        continue;
-                    }
-                    skipping_spaces = false;
-                }
-                chunk.push(ch);
-                cur_w += cw;
-            }
-            if !chunk.is_empty() {
-                cur.push(Span::styled(chunk, span.style));
-            }
-        }
-        if !cur.is_empty() {
-            out.push(Line::from(cur));
+        for_each_wrapped_row(line, width, |row| {
+            out.push(row);
             out_links.push(Vec::new());
             out_images.push(None);
-        }
+        });
     }
     debug_assert_eq!(out.len(), out_links.len());
     debug_assert_eq!(out.len(), out_images.len());
     (out, out_links, out_images)
+}
+
+fn fits_hard_wrap_width(line: &Line<'_>, width: usize) -> bool {
+    let Some(remaining) = width.checked_sub(line_width(line)) else {
+        return false;
+    };
+    // CellWidth reserves a separate cell for each halfwidth kana sound mark.
+    let sound_marks: usize = line
+        .spans
+        .iter()
+        .filter(|span| !span.content.is_ascii())
+        .map(|span| span.content.matches(['\u{ff9e}', '\u{ff9f}']).count())
+        .sum();
+    sound_marks <= remaining
+}
+
+fn for_each_wrapped_row(line: Line<'static>, width: usize, mut emit: impl FnMut(Line<'static>)) {
+    let text = Span::raw(
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>(),
+    );
+    let mut spans = line.spans.into_iter();
+    let mut span = spans
+        .next()
+        .expect("an overwide line has at least one span");
+    let mut span_end = span.content.len();
+    let mut row = Vec::new();
+    let mut chunk = 0..0;
+    let mut columns = 0usize;
+    let mut skipping_spaces = false;
+    let push_chunk = |row: &mut Vec<_>, chunk: &mut std::ops::Range<usize>, style| {
+        if chunk.start < chunk.end {
+            row.push(Span::styled(
+                text.content[std::mem::take(chunk)].to_owned(),
+                style,
+            ));
+        }
+    };
+
+    let mut end = 0;
+    for grapheme in text.styled_graphemes(Style::default()) {
+        let symbol = grapheme.symbol;
+        // styled_graphemes skips control characters, which still occupy source bytes.
+        let remainder = text.content[end..].trim_start_matches(char::is_control);
+        let start = text.content.len() - remainder.len();
+        end = start + symbol.len();
+        if start >= span_end {
+            push_chunk(&mut row, &mut chunk, span.style);
+            // A grapheme crossing a style boundary takes its first byte's style.
+            while start >= span_end {
+                span = spans.next().expect("span ranges cover the joined text");
+                span_end += span.content.len();
+            }
+            skipping_spaces = false;
+        }
+
+        let cells = usize::from(symbol.cell_width());
+        if columns > 0 && columns + cells > width {
+            push_chunk(&mut row, &mut chunk, span.style);
+            emit(Line::from(std::mem::take(&mut row)));
+            columns = 0;
+            skipping_spaces = true;
+        }
+        // Only plain spaces in the span that wrapped are dropped at the break.
+        if skipping_spaces && symbol == " " {
+            continue;
+        }
+        skipping_spaces = false;
+        if chunk.start == chunk.end {
+            chunk.start = start;
+        }
+        chunk.end = end;
+        columns += cells;
+    }
+    push_chunk(&mut row, &mut chunk, span.style);
+    if !row.is_empty() {
+        emit(Line::from(row));
+    }
 }
 
 // ============================================================
@@ -2577,6 +2621,169 @@ mod tests {
         let out = hard_wrap_lines(vec![line], 40);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].to_string(), "short");
+    }
+
+    fn cell_columns(line: &Line<'_>) -> usize {
+        line.spans
+            .iter()
+            .flat_map(|span| span.styled_graphemes(Style::default()))
+            .map(|grapheme| usize::from(grapheme.symbol.cell_width()))
+            .sum()
+    }
+
+    #[test]
+    fn hard_wrap_keeps_cross_span_graphemes_in_their_first_style() {
+        let first_style = Style::default().bold();
+        let next_style = Style::default().italic();
+        for (first, rest, width) in [("⚠", "️", 2), ("👩", "‍💻", 2), ("e", "́", 1), ("ｶ", "ﾞ", 2)]
+        {
+            let cluster = format!("{first}{rest}");
+            let original = Line::from(vec![
+                Span::raw("a"),
+                Span::styled(first, first_style),
+                Span::raw(""),
+                Span::styled(format!("{rest}!b"), next_style),
+            ]);
+            let rows = hard_wrap_lines(vec![original], width);
+            assert_eq!(
+                rows.iter().map(Line::to_string).collect::<String>(),
+                format!("a{cluster}!b")
+            );
+            assert!(rows.iter().all(|row| cell_columns(row) <= width));
+            assert!(
+                rows.iter()
+                    .flat_map(|row| &row.spans)
+                    .any(|span| { span.content == cluster && span.style == first_style })
+            );
+            assert!(
+                rows.iter()
+                    .flat_map(|row| &row.spans)
+                    .filter(|span| { span.content.contains(['!', 'b']) })
+                    .all(|span| span.style == next_style)
+            );
+        }
+    }
+
+    #[test]
+    fn hard_wrap_counts_sound_marks_before_the_fit_check() {
+        for cluster in ["ｶﾞ", "ﾊﾟ"] {
+            let original = Line::from(format!("a{cluster}!"));
+            assert_eq!(line_width(&original), 3);
+            let rows = hard_wrap_lines(vec![original.clone()], 3);
+            assert_eq!(
+                rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+                [format!("a{cluster}"), "!".into()]
+            );
+            assert!(rows.iter().all(|row| cell_columns(row) <= 3));
+            assert_eq!(hard_wrap_lines(vec![original.clone()], 4), [original]);
+        }
+    }
+
+    #[test]
+    fn hard_wrap_tracks_source_styles_after_controls() {
+        let style = Style::default().bold();
+        let line = Line::from(vec![Span::raw("a\t"), Span::styled("⚠️!", style)]);
+        assert_eq!(
+            hard_wrap_lines(vec![line], 2),
+            [
+                Line::from("a"),
+                Line::from(Span::styled("⚠️", style)),
+                Line::from(Span::styled("!", style))
+            ]
+        );
+    }
+
+    #[test]
+    fn hard_wrap_handles_narrow_width_and_zero_column_symbols() {
+        let original = Line::from("a中\u{200b}b");
+        assert_eq!(
+            hard_wrap_lines(vec![original.clone()], 0).as_slice(),
+            std::slice::from_ref(&original)
+        );
+        let rows = hard_wrap_lines(vec![original.clone()], 1);
+        assert_eq!(
+            rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["a", "中", "\u{200b}b"]
+        );
+        let rows = hard_wrap_lines(vec![original], 2);
+        assert_eq!(
+            rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["a", "中\u{200b}", "b"]
+        );
+    }
+
+    #[test]
+    fn hard_wrap_preserves_indent_and_span_local_space_skipping() {
+        let line = Line::from(vec![Span::raw("  a    "), Span::raw(" b  \u{301}c")]);
+        let rows = hard_wrap_lines(vec![line], 3);
+        assert_eq!(
+            rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["  a", " b ", " \u{301}c"]
+        );
+        assert!(rows.iter().all(|row| cell_columns(row) <= 3));
+    }
+
+    #[test]
+    fn hard_wrap_drops_split_metadata_and_moves_following_anchors() {
+        let anchor = ImageAnchor {
+            path: "fixture.png".into(),
+            alt: "fixture".into(),
+            shape: super::super::images::ImageShape { px_w: 4, px_h: 4 },
+            cols: 1,
+            rows: 1,
+        };
+        let link = LinkSpan {
+            start: 0,
+            end: 2,
+            target: "https://example.test".into(),
+        };
+        let lines = vec![Line::from("ab⚠️!=="), Line::from("ok"), Line::from("img")];
+        let links = vec![vec![link.clone()], vec![link.clone()]];
+        let tags = vec![Some(anchor.clone()), None, Some(anchor.clone())];
+        let (rows, links, tags) = hard_wrap_lines_with_links(lines, links, tags, 3);
+        assert_eq!(
+            rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["ab", "⚠️!", "==", "ok", "img"]
+        );
+        assert_eq!(links, [vec![], vec![], vec![], vec![link], vec![]]);
+        assert_eq!(tags, [None, None, None, None, Some(anchor)]);
+        let images = image_side_channel(&tags, rows.len(), 0, PREFIX_WIDTH);
+        assert_eq!(images.len(), rows.len());
+        assert_eq!(images[4][0].line, 4);
+    }
+
+    #[test]
+    fn fenced_profiles_keep_graphemes_and_the_numbered_gutter() {
+        let palette = ThemePalette::default();
+        for profile in [Profile::Content, Profile::Thinking] {
+            for (fence, width, gutter) in [("js", 38, "    1  │ "), ("", 33, "  │ ")] {
+                let text =
+                    format!("```{fence}\nconst changed = \"critical⚠️\" !== current;\n```\n");
+                let mut stream = StreamingRender::new(profile);
+                let cut = text.find('\u{fe0f}').unwrap();
+                stream.push(&text[..cut]);
+                assert!(!stream.lines(width, &palette).is_empty());
+                stream.push(&text[cut..]);
+                for rows in [
+                    stream.lines(width, &palette),
+                    &full_lines(&text, width, profile, &palette),
+                ] {
+                    let body = rows
+                        .iter()
+                        .position(|row| row.to_string().starts_with(gutter))
+                        .unwrap();
+                    assert_eq!(
+                        rows[body].to_string(),
+                        format!("{gutter}const changed = \"critical⚠️\" ")
+                    );
+                    assert_eq!(rows[body + 1].to_string(), "!== current;");
+                    assert!(
+                        rows.iter()
+                            .all(|row| cell_columns(row) <= usize::from(width))
+                    );
+                }
+            }
+        }
     }
 
     #[test]
