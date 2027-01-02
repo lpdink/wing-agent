@@ -31,6 +31,11 @@ pub use image::ImageStage;
 pub use widget::ComposerWidget;
 pub use widget::cursor_screen_pos;
 
+/// Whether the modifiers make an enter-like key insert a newline instead of submitting.
+pub(crate) fn has_enter_newline_modifier(modifiers: KeyModifiers) -> bool {
+    modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+}
+
 /// The draft's wrapped rows for one draw. The draft and chip labels stay fixed
 /// while the same rows are reused at a matching text width.
 #[derive(Default)]
@@ -297,8 +302,6 @@ impl InputArea {
 
     fn dispatch_key(&mut self, key: KeyEvent, chrome: Chrome) -> InputAction {
         let mods = key.modifiers;
-        let has_shift = mods.contains(KeyModifiers::SHIFT);
-        let has_alt = mods.contains(KeyModifiers::ALT);
         let has_ctrl = mods.contains(KeyModifiers::CONTROL);
 
         // C0 control character normalization: some terminals send raw
@@ -316,7 +319,7 @@ impl InputArea {
             }
             _ if is_enter_like => {
                 // Shift+Enter or Alt+Enter → insert newline.
-                if has_shift || has_alt {
+                if has_enter_newline_modifier(mods) {
                     self.insert_newline();
                     return InputAction::None;
                 }
