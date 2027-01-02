@@ -849,3 +849,375 @@ async fn test_selection_autoscroll_deadline_survives_busy_iterations() {
         "the absolute deadline must keep firing despite frequent loop iterations, got {fires}"
     );
 }
+
+fn app_with_selection_text(region: SelectionRegion, text: &str) -> App {
+    match region {
+        SelectionRegion::Composer => app_with_draft(text),
+        SelectionRegion::Chat => {
+            let mut app = test_app();
+            app.clear_welcome();
+            app.chat.push(ChatCell::UserMessage(text.into()));
+            app
+        }
+    }
+}
+
+fn selection_text_origin(app: &App, region: SelectionRegion) -> (u16, u16) {
+    match region {
+        SelectionRegion::Composer => {
+            let (x, y, _) = composer_text(app);
+            (x, y)
+        }
+        SelectionRegion::Chat => {
+            let band = app.chat.geometry().area;
+            (band.x + 2, band.y + 1)
+        }
+    }
+}
+
+fn assert_single_copy(app: &mut App, expected: &str) {
+    match app.drain_intents().as_slice() {
+        [AppIntent::CopyToClipboard(text)] => assert_eq!(text, expected),
+        other => panic!("expected one clipboard intent for {expected:?}, got {other:?}"),
+    }
+    assert!(!app.selection.is_press_active());
+    assert!(app.selection.deadline().is_none());
+}
+
+#[test]
+fn test_selection_includes_both_endpoints_in_every_direction() {
+    let text = "abcdefgh";
+    for region in [SelectionRegion::Chat, SelectionRegion::Composer] {
+        let mut app = app_with_selection_text(region, text);
+        let mut terminal = test_terminal(40, 12);
+        draw(&mut app, &mut terminal);
+        let (x, y) = selection_text_origin(&app, region);
+        let width = text.len() as u16;
+
+        for start in 0..width {
+            for end in (0..width).filter(|&col| col != start) {
+                let from = start.min(end);
+                let to = start.max(end) + 1;
+                app.handle_mouse(press((x + start, y)));
+                draw(&mut app, &mut terminal);
+                assert!(reversed_cells(&terminal).is_empty());
+                app.handle_mouse(drag((x + end, y)));
+                draw(&mut app, &mut terminal);
+                assert_eq!(
+                    reversed_cells(&terminal),
+                    (from..to).map(|col| (x + col, y)).collect::<Vec<_>>(),
+                    "{region:?}: {start} to {end}"
+                );
+                assert!(app.drain_intents().is_empty(), "copy waits for release");
+                app.handle_mouse(release((x + end, y)));
+                assert_single_copy(&mut app, &text[usize::from(from)..usize::from(to)]);
+                draw(&mut app, &mut terminal);
+                assert!(reversed_cells(&terminal).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn test_selection_crosses_the_anchor_and_uses_the_final_release_position() {
+    for region in [SelectionRegion::Chat, SelectionRegion::Composer] {
+        let mut app = app_with_selection_text(region, "hello world");
+        let mut terminal = test_terminal(40, 12);
+        draw(&mut app, &mut terminal);
+        let (x, y) = selection_text_origin(&app, region);
+
+        app.handle_mouse(press((x + 2, y)));
+        draw(&mut app, &mut terminal);
+        for (end, from, to) in [(0, 0, 3), (4, 2, 5)] {
+            app.handle_mouse(drag((x + end, y)));
+            draw(&mut app, &mut terminal);
+            assert_eq!(
+                reversed_cells(&terminal),
+                (from..to).map(|col| (x + col, y)).collect::<Vec<_>>(),
+                "{region:?}: drag to {end}"
+            );
+        }
+        app.handle_mouse(release((x + 1, y)));
+        assert_single_copy(&mut app, "el");
+        draw(&mut app, &mut terminal);
+        assert!(reversed_cells(&terminal).is_empty());
+
+        for (start, expected) in [(4, "hello"), (1, "he")] {
+            app.handle_mouse(press((x + start, y)));
+            draw(&mut app, &mut terminal);
+            app.handle_mouse(release((x, y)));
+            assert_single_copy(&mut app, expected);
+        }
+    }
+}
+
+#[test]
+fn test_selection_copies_wide_text_from_either_cell() {
+    for region in [SelectionRegion::Chat, SelectionRegion::Composer] {
+        let mut app = app_with_selection_text(region, "A你B");
+        let mut terminal = test_terminal(40, 12);
+        draw(&mut app, &mut terminal);
+        let (x, y) = selection_text_origin(&app, region);
+        assert_eq!(terminal.backend().buffer()[(x + 1, y)].symbol(), "你");
+
+        for wide in [1, 2] {
+            for (neighbor, expected, columns) in [(0, "A你", 0..3), (3, "你B", 1..4)] {
+                for (start, end) in [(wide, neighbor), (neighbor, wide)] {
+                    app.handle_mouse(press((x + start, y)));
+                    draw(&mut app, &mut terminal);
+                    app.handle_mouse(drag((x + end, y)));
+                    draw(&mut app, &mut terminal);
+                    // Terminal diff emits the wide glyph once and skips its continuation cell.
+                    assert_eq!(
+                        reversed_cells(&terminal),
+                        columns
+                            .clone()
+                            .filter(|&col| col != 2)
+                            .map(|col| (x + col, y))
+                            .collect::<Vec<_>>(),
+                        "{region:?}: {start} to {end}"
+                    );
+                    app.handle_mouse(release((x + end, y)));
+                    assert_single_copy(&mut app, expected);
+                    draw(&mut app, &mut terminal);
+                    assert!(reversed_cells(&terminal).is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_selection_across_a_soft_wrap_in_both_directions() {
+    let mut app = app_with_draft("abcdefghijklmnopqrstuvwx");
+    let mut terminal = test_terminal(26, 12);
+    draw(&mut app, &mut terminal);
+    let (x, y, rows) = composer_text(&app);
+    assert_eq!(rows, 2);
+    let b = (x + 1, y);
+    let v = (x + 3, y + 1);
+    for (start, end) in [(b, v), (v, b)] {
+        app.handle_mouse(press(start));
+        app.handle_mouse(drag(end));
+        draw(&mut app, &mut terminal);
+        assert_eq!(
+            reversed_cells(&terminal),
+            (1..18)
+                .map(|col| (x + col, y))
+                .chain((0..4).map(|col| (x + col, y + 1)))
+                .collect::<Vec<_>>()
+        );
+        app.handle_mouse(release(end));
+        assert_single_copy(&mut app, "bcdefghijklmnopqrstuv");
+    }
+}
+
+#[test]
+fn test_selection_across_a_line_break_in_both_directions() {
+    for region in [SelectionRegion::Chat, SelectionRegion::Composer] {
+        let mut app = app_with_selection_text(region, "abc\ndef");
+        let mut terminal = test_terminal(40, 12);
+        draw(&mut app, &mut terminal);
+        let (x, y) = selection_text_origin(&app, region);
+        let b = (x + 1, y);
+        let e = (x + 1, y + 1);
+        for (start, end) in [(b, e), (e, b)] {
+            app.handle_mouse(press(start));
+            draw(&mut app, &mut terminal);
+            app.handle_mouse(drag(end));
+            draw(&mut app, &mut terminal);
+            let reversed = reversed_cells(&terminal);
+            assert!(reversed.contains(&b));
+            assert!(reversed.contains(&e));
+            assert!(!reversed.contains(&(x, y)));
+            assert!(!reversed.contains(&(x + 2, y + 1)));
+            app.handle_mouse(release(end));
+            assert_single_copy(&mut app, "bc\nde");
+        }
+    }
+}
+
+#[test]
+fn test_selection_going_back_to_the_composer_anchor_places_the_cursor() {
+    let mut app = app_with_draft("hello world");
+    let mut terminal = test_terminal(40, 12);
+    draw(&mut app, &mut terminal);
+    let (x, y, _) = composer_text(&app);
+    let anchor = (x + 2, y);
+    for motion in [vec![], vec![anchor], vec![(x, y), anchor]] {
+        app.handle_mouse(press(anchor));
+        for at in motion {
+            app.handle_mouse(drag(at));
+        }
+        draw(&mut app, &mut terminal);
+        assert!(reversed_cells(&terminal).is_empty());
+        app.handle_mouse(release(anchor));
+        assert!(app.drain_intents().is_empty());
+        assert_eq!(app.input.cursor_col, 2);
+        assert!(!app.selection.is_press_active());
+    }
+}
+
+#[test]
+fn test_reverse_selection_copies_the_whole_paste_label() {
+    let mut app = app_with_draft("see ");
+    app.input.insert_str("1\n2\n3\n4");
+    let mut terminal = test_terminal(60, 12);
+    draw(&mut app, &mut terminal);
+    let (x, y, _) = composer_text(&app);
+    let expected = "see [Pasted text #1 +3 lines]";
+    app.handle_mouse(press((x + 12, y)));
+    app.handle_mouse(drag((x, y)));
+    draw(&mut app, &mut terminal);
+    assert_eq!(
+        reversed_cells(&terminal),
+        (0..expected.len() as u16)
+            .map(|col| (x + col, y))
+            .collect::<Vec<_>>()
+    );
+    app.handle_mouse(release((x, y)));
+    assert_single_copy(&mut app, expected);
+}
+
+#[test]
+fn test_reverse_selection_follows_the_trailing_edge_of_an_animating_label() {
+    use crate::tui::ClipboardEvent;
+
+    let mut app = app_with_draft("see ");
+    app.handle_clipboard(ClipboardEvent::ImageReadStarted {
+        mime: "image/png".into(),
+    });
+    app.input.insert_str(" tail");
+    let mut terminal = test_terminal(60, 12);
+    draw(&mut app, &mut terminal);
+    let (x, y, _) = composer_text(&app);
+    app.handle_mouse(press((x + 6, y)));
+    app.handle_mouse(drag((x, y)));
+    let expected = "see [Image #1 ⠋ ↓256KB]";
+    app.handle_clipboard(ClipboardEvent::ReadProgress {
+        received: 256 * 1024,
+    });
+    draw(&mut app, &mut terminal);
+    assert_eq!(
+        reversed_cells(&terminal),
+        (0..expected.chars().count() as u16)
+            .map(|col| (x + col, y))
+            .collect::<Vec<_>>()
+    );
+    app.handle_mouse(release((x, y)));
+    assert_single_copy(&mut app, expected);
+}
+
+#[test]
+fn test_edge_scroll_keeps_the_original_pointer_column_in_both_directions() {
+    for direction in [-1, 1] {
+        let mut app = app_with_tall_message();
+        let mut terminal = test_terminal(40, 12);
+        draw(&mut app, &mut terminal);
+        app.chat.scroll_up(10);
+        draw(&mut app, &mut terminal);
+        let band = app.chat.geometry().area;
+        let x = band.x + 3;
+        let anchor = (x, band.y + 3);
+        let edge = (
+            x,
+            if direction < 0 {
+                band.y
+            } else {
+                band.bottom() - 1
+            },
+        );
+        app.handle_mouse(press(anchor));
+        draw(&mut app, &mut terminal);
+        app.handle_mouse(drag(edge));
+        draw(&mut app, &mut terminal);
+        assert_eq!(app.selection.auto_scroll(), direction);
+
+        for _ in 0..2 {
+            assert!(app.tick_selection_autoscroll());
+            draw(&mut app, &mut terminal);
+            let reversed = reversed_cells(&terminal);
+            assert!(reversed.contains(&edge));
+            let outside = (if direction < 0 { x - 1 } else { x + 1 }, edge.1);
+            assert!(!reversed.contains(&outside), "direction {direction}");
+        }
+        app.handle_mouse(release(edge));
+        assert!(matches!(
+            app.drain_intents().as_slice(),
+            [AppIntent::CopyToClipboard(_)]
+        ));
+        assert_eq!(app.selection.auto_scroll(), 0);
+        assert!(app.selection.deadline().is_none());
+        draw(&mut app, &mut terminal);
+        assert!(reversed_cells(&terminal).is_empty());
+    }
+}
+
+#[test]
+fn test_composer_selection_click_keeps_its_position_when_the_label_grows() {
+    use crate::tui::ClipboardEvent;
+
+    for redraw in [false, true] {
+        let mut app = app_with_draft("aa ");
+        app.handle_clipboard(ClipboardEvent::ImageReadStarted {
+            mime: "image/png".into(),
+        });
+        app.input.insert_str("z");
+        let mut terminal = test_terminal(40, 12);
+        draw(&mut app, &mut terminal);
+        let (x, y, _) = composer_text(&app);
+        let at = (x + "aa [Image #1 ⠋]".chars().count() as u16, y);
+        app.handle_mouse(press(at));
+        app.handle_clipboard(ClipboardEvent::ReadProgress {
+            received: 256 * 1024,
+        });
+        if redraw {
+            draw(&mut app, &mut terminal);
+            assert!(reversed_cells(&terminal).is_empty());
+        }
+        app.handle_mouse(release(at));
+        let intents = app.drain_intents();
+        assert!(intents.is_empty(), "a stationary click emitted {intents:?}");
+        assert_eq!(
+            app.input.cursor_col,
+            "aa [Image #1 ⠋ ↓256KB]".chars().count()
+        );
+        assert!(!app.selection.is_press_active());
+    }
+}
+
+#[test]
+fn test_composer_selection_release_at_the_same_cell_copies_the_shifted_highlight() {
+    use crate::tui::ClipboardEvent;
+
+    for redraw in [false, true] {
+        let mut app = app_with_draft("aa ");
+        app.handle_clipboard(ClipboardEvent::ImageReadStarted {
+            mime: "image/png".into(),
+        });
+        app.input.insert_str(" zz");
+        let mut terminal = test_terminal(40, 12);
+        draw(&mut app, &mut terminal);
+        let (x, y, _) = composer_text(&app);
+        let first_z = x + "aa [Image #1 ⠋] ".chars().count() as u16;
+        app.handle_mouse(press((first_z + 1, y)));
+        app.handle_mouse(drag((first_z, y)));
+        app.handle_clipboard(ClipboardEvent::ReadProgress {
+            received: 256 * 1024,
+        });
+        if redraw {
+            draw(&mut app, &mut terminal);
+            app.handle_mouse(drag((first_z, y)));
+            draw(&mut app, &mut terminal);
+            let shifted_z = x + "aa [Image #1 ⠋ ↓256KB] ".chars().count() as u16;
+            assert_eq!(
+                reversed_cells(&terminal),
+                [(shifted_z, y), (shifted_z + 1, y)]
+            );
+        }
+        app.handle_mouse(release((first_z, y)));
+        assert_single_copy(&mut app, "zz");
+        draw(&mut app, &mut terminal);
+        assert!(reversed_cells(&terminal).is_empty());
+    }
+}

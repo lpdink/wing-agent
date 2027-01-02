@@ -477,9 +477,13 @@ impl InputArea {
             vis_col as usize,
             text_width,
         );
-        self.cursor_row = row.logical_line;
-        self.cursor_col = point.point;
-        self.desired_col = None;
+        self.set_cursor_at(row.logical_line, point.point);
+    }
+
+    pub(crate) fn set_cursor_at(&mut self, line: usize, col: usize) {
+        self.cursor_row = line;
+        self.cursor_col = col;
+        self.clear_desired_col();
     }
 
     /// Get cursor screen position as `(x, y)` relative to `area`.

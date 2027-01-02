@@ -1,13 +1,14 @@
 //! The text-selection gesture — its lifecycle, its rules and its timers.
 //!
-//! A drag is one session with four pieces of state, all owned by [`SelectionSession`]:
+//! A drag is one session, with its state owned by [`SelectionSession`]:
 //!
 //! * the anchor / focus state machine ([`Selection`], `ui::selection`) — the coordinates themselves;
 //! * the **fingerprint** of the region the press landed in ([`SelectionGuard`]) — see
 //!   [`SelectionSession::needs_abort`] for the one invalidation rule;
 //! * the markdown link recorded under the pointer at press time — a click opens *that* link, never
 //!   whatever scrolled under the pointer since;
-//! * the edge auto-scroll **deadline** (absolute, see [`SELECTION_AUTOSCROLL_DELAY`]).
+//! * the edge auto-scroll **deadline** (absolute, see [`SELECTION_AUTOSCROLL_DELAY`]);
+//! * the last composer screen cell, which lets a stationary pointer keep its hit through a chip relabel.
 //!
 //! Two rules live here once, for both readers:
 //!
@@ -30,9 +31,12 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use ratatui::layout::Position;
+
 use crate::ui::input_area::ChipLabelShift;
 use crate::ui::input_area::pointer;
 use crate::ui::selection::Selection;
+use crate::ui::selection::SelectionHit;
 use crate::ui::selection::SelectionPoint;
 use crate::ui::selection::SelectionRegion;
 
@@ -103,12 +107,18 @@ pub(super) enum SelectionGuard {
     },
 }
 
+/// The screen cell last handled by the composer gesture.
+#[derive(Debug)]
+struct ComposerPointer {
+    position: Position,
+    relabeled: bool,
+}
+
 /// One text-selection gesture, from press to release (or abort).
 ///
 /// Reads mirror the state machine's own names (`is_press_active`, `region`,
-/// `anchor`, …), so a caller cannot tell where the coordinates live — only the
-/// three pieces of gesture state around them (`link`, `deadline`, the
-/// fingerprint) have names of their own.
+/// `anchor`, …). The session also owns the link, deadline, fingerprint and
+/// last composer screen cell.
 #[derive(Debug, Default)]
 pub(super) struct SelectionSession {
     /// The anchor / focus coordinates of the drag.
@@ -128,6 +138,7 @@ pub(super) struct SelectionSession {
     /// rebuilds its timer arm on every iteration — a relative sleep would be
     /// starved by streaming events. `None` while no drag rests on an edge.
     autoscroll_at: Option<Instant>,
+    composer_pointer: Option<ComposerPointer>,
 }
 
 impl SelectionSession {
@@ -135,11 +146,28 @@ impl SelectionSession {
     ///
     /// A new press always starts from scratch: the previous deadline and any
     /// recorded link are dropped here, so the invariants hold by construction.
-    fn begin(&mut self, at: SelectionPoint, guard: SelectionGuard) {
+    fn begin(&mut self, at: SelectionHit, guard: SelectionGuard) {
         self.selection.begin(at);
         self.guard = Some(guard);
         self.link = None;
         self.autoscroll_at = None;
+        self.composer_pointer = None;
+    }
+
+    fn record_composer_pointer(&mut self, position: Position) {
+        self.composer_pointer = Some(ComposerPointer {
+            position,
+            relabeled: false,
+        });
+    }
+
+    /// Keep the shifted logical hit while the pointer stays on the same screen cell.
+    fn preserved_composer_hit(&self, position: Position) -> Option<SelectionHit> {
+        let pointer = self.composer_pointer.as_ref()?;
+        if pointer.relabeled && pointer.position == position {
+            return self.selection.focus_hit();
+        }
+        None
     }
 
     /// Record the link under the pointer at press time (chat presses only).
@@ -148,7 +176,7 @@ impl SelectionSession {
     }
 
     /// Extend the gesture to `at`.
-    fn drag_to(&mut self, at: SelectionPoint) {
+    fn drag_to(&mut self, at: SelectionHit) {
         self.selection.drag_to(at);
     }
 
@@ -164,14 +192,20 @@ impl SelectionSession {
     pub(super) fn shift_composer_selection(&mut self, shift: ChipLabelShift) {
         self.selection
             .shift_composer(shift.row, shift.from, shift.delta);
+        if let Some(pointer) = &mut self.composer_pointer
+            && shift.delta != 0
+        {
+            pointer.relabeled = true;
+        }
     }
 
     /// Finish the drag: returns the ordered bounds when the selection is
     /// non-empty, then clears every piece of the session's state.
-    fn release(&mut self, at: SelectionPoint) -> Option<(SelectionPoint, SelectionPoint)> {
+    fn release(&mut self, at: SelectionHit) -> Option<(SelectionPoint, SelectionPoint)> {
         self.guard = None;
         self.link = None;
         self.autoscroll_at = None;
+        self.composer_pointer = None;
         self.selection.release(at)
     }
 
@@ -182,6 +216,7 @@ impl SelectionSession {
         self.guard = None;
         self.link = None;
         self.autoscroll_at = None;
+        self.composer_pointer = None;
         self.selection.cancel();
     }
 
@@ -281,7 +316,7 @@ impl SelectionSession {
         self.selection.bounds()
     }
 
-    /// The moving end of the selection, if any.
+    /// The pointer position before snapping, if any.
     pub(super) fn focus(&self) -> Option<SelectionPoint> {
         self.selection.focus()
     }
@@ -290,6 +325,11 @@ impl SelectionSession {
     pub(super) fn auto_scroll(&self) -> i8 {
         self.selection.auto_scroll()
     }
+}
+
+/// One display cell is enough to include a chat grapheme by intersection.
+fn chat_cell_hit(point: SelectionPoint) -> SelectionHit {
+    SelectionHit::new(point, point.col.saturating_add(1))
 }
 
 impl App {
@@ -311,26 +351,38 @@ impl App {
         else {
             return MouseOutcome::Ignored;
         };
-        let point = hit.point;
         // No `chat.unfollow()` here: the composer selection has nothing to do
         // with the chat's follow contract, and no edge auto-scroll either — a
         // composer press even disarms a stale chat deadline (`begin`).
         let guard = self.selection_fingerprint(SelectionRegion::Composer);
-        self.selection.begin(point, guard);
+        self.selection
+            .begin(SelectionHit::new(hit.point, hit.focus.col), guard);
+        self.selection
+            .record_composer_pointer(Position::new(column, row));
         MouseOutcome::Immediate
     }
 
     /// Drag inside the composer: extend the selection, including the character
     /// under the pointer (the mirror of `ChatView::snap_focus_right`).
     pub(super) fn composer_drag(&mut self, column: u16, row: u16) -> bool {
-        if !self.selection.is_press_active() {
+        let position = Position::new(column, row);
+        if !self.selection.is_press_active()
+            || self.selection.preserved_composer_hit(position).is_some()
+        {
             return false;
         }
-        let Some(point) = pointer::focus(&self.input, self.input.rendered_area(), column, row)
-        else {
+        let Some(hit) = pointer::hit(&self.input, self.input.rendered_area(), column, row) else {
             return false;
         };
-        self.selection.drag_to(point);
+        // Returning to the insertion point keeps the composer gesture a click.
+        let end = if self.selection.anchor() == Some(hit.point) {
+            hit.point
+        } else {
+            hit.focus
+        };
+        self.selection
+            .drag_to(SelectionHit::new(hit.point, end.col));
+        self.selection.record_composer_pointer(position);
         true
     }
 
@@ -345,18 +397,24 @@ impl App {
             self.cancel_selection();
             return MouseOutcome::Immediate;
         };
-        // The composer decides click vs. drag **positionally**: a motion event that stayed on the same cell is
-        // still a click, and dragging away and back onto the anchor is a zero-width selection. The character
-        // under the pointer is the only thing that matters here.
-        let dragged = self.selection.anchor() != Some(hit.point);
-        if !dragged {
+        let preserved = self
+            .selection
+            .preserved_composer_hit(Position::new(column, row));
+        let endpoint = preserved.unwrap_or_else(|| SelectionHit::new(hit.point, hit.focus.col));
+        let point = endpoint.point();
+        // Returning to the logical anchor is a click, including after a relabel.
+        if self.selection.anchor() == Some(point) {
             self.cancel_selection();
-            let chrome = self.input.chrome();
-            self.input
-                .set_cursor_from_visual(chrome, hit.vis_row, hit.display_col);
+            if preserved.is_some() {
+                self.input.set_cursor_at(point.row, usize::from(point.col));
+            } else {
+                let chrome = self.input.chrome();
+                self.input
+                    .set_cursor_from_visual(chrome, hit.vis_row, hit.display_col);
+            }
             return MouseOutcome::Immediate;
         }
-        let bounds = self.selection.release(hit.focus);
+        let bounds = self.selection.release(endpoint);
         let Some(text) = bounds.and_then(|bounds| pointer::selected_text(&self.input, bounds))
         else {
             return MouseOutcome::Immediate;
@@ -381,7 +439,7 @@ impl App {
         // link selects its text.
         let link = self.chat.link_at(column, row).map(str::to_owned);
         let guard = self.selection_fingerprint(SelectionRegion::Chat);
-        self.selection.begin(point, guard);
+        self.selection.begin(chat_cell_hit(point), guard);
         self.selection.note_link(link);
         // Freeze follow for the duration of the drag: the render pins the viewport to the bottom edge and
         // re-arms `auto_scroll` whenever the offset sits there, so streaming content would yank the view away.
@@ -406,7 +464,10 @@ impl App {
         // The pointer selects the character it rests on (reference behaviour): snap the focus to the right
         // edge of that grapheme so the copy takes it whole. A click never gets here, so "press and release
         // without moving = no selection" holds.
-        self.selection.drag_to(self.chat.snap_focus_right(point));
+        self.selection.drag_to(SelectionHit::new(
+            point,
+            self.chat.snap_focus_right(point).col,
+        ));
         let area = self.chat.geometry().area;
         let direction = if row <= area.y {
             -1
@@ -454,13 +515,12 @@ impl App {
                 // Include the character under the pointer (reference
                 // behaviour) — but only for a real drag: a plain click must
                 // stay zero-width, and snapping it would select one character.
-                let point = if self.selection.is_dragged() || self.selection.anchor() != Some(point)
-                {
-                    self.chat.snap_focus_right(point)
+                let hit = if self.selection.is_dragged() || self.selection.anchor() != Some(point) {
+                    SelectionHit::new(point, self.chat.snap_focus_right(point).col)
                 } else {
-                    point
+                    point.into()
                 };
-                self.selection.release(point)
+                self.selection.release(hit)
             }
             None => {
                 self.selection.cancel();
@@ -562,7 +622,7 @@ impl App {
                 .saturating_add_signed(direction as isize)
                 .min(self.chat.content_height().saturating_sub(1));
             self.selection
-                .drag_to(SelectionPoint::chat(vrow, focus.col));
+                .drag_to(chat_cell_hit(SelectionPoint::chat(vrow, focus.col)));
         }
         self.selection.arm_next_step();
         true
