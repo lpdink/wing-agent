@@ -15,6 +15,7 @@ mod interaction;
 mod modal;
 mod program_status;
 mod projection;
+mod question_record;
 mod render_performance;
 mod scrollbar;
 mod selection;
