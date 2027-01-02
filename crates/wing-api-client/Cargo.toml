@@ -9,7 +9,7 @@ description = "Hand-written Rust HTTP client for Wing Gateway API"
 [dependencies]
 reqwest = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }

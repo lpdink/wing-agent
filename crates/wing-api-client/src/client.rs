@@ -103,7 +103,7 @@ pub struct GatewayClient {
     http: Client,
     base_url: String,
     auth_headers: HeaderMap,
-    memory_writer: Arc<OnceCell<Client>>,
+    single_attempt_writer: Arc<OnceCell<Client>>,
 }
 
 impl GatewayClient {
@@ -119,7 +119,7 @@ impl GatewayClient {
             http,
             base_url: base_url.into(),
             auth_headers,
-            memory_writer: Arc::new(OnceCell::new()),
+            single_attempt_writer: Arc::new(OnceCell::new()),
         })
     }
 
@@ -722,6 +722,14 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
+    /// Read the settings catalog without redirects, retries or idle connection reuse.
+    pub async fn settings_schema_once(&self) -> Result<SettingsSchemaResponse, ApiClientError> {
+        let request = self
+            .single_attempt_request(Method::GET, "/api/settings/schema")
+            .await?;
+        Self::send_json(request).await
+    }
+
     /// 读当前配置：稀疏文档（密文叶子 = `null`）+ 指纹 + 密文状态 + 问题。
     ///
     /// **回传契约**：密文的 `null` 必须原样带回 [`Self::settings_set`]（`null` = 保留磁盘现值；
@@ -731,6 +739,18 @@ impl GatewayClient {
             .http
             .get(format!("{}{}", self.base_url, "/api/settings/get"));
         Self::send_json(request).await
+    }
+
+    /// Read the snapshot once and reject numbers that a full-document save would change.
+    pub async fn settings_get_once(&self) -> Result<SettingsGetResponse, ApiClientError> {
+        let request = self
+            .single_attempt_request(Method::GET, "/api/settings/get")
+            .await?;
+        let bytes = Self::send_checked(request).await?.bytes().await?;
+        let snapshot: SettingsGetResponse = serde_json::from_slice(&bytes)?;
+        let raw: RawSettingsDocument<'_> = serde_json::from_slice(&bytes)?;
+        check_settings_numbers(raw.values, &snapshot.values, &mut Vec::new())?;
+        Ok(snapshot)
     }
 
     /// 极简健康判定（启动路径的预检：`valid=false` ⇒ 网关处于 setup mode，走修复流程）。
@@ -751,6 +771,29 @@ impl GatewayClient {
         req: &SettingsSetRequest,
     ) -> Result<SettingsSetResponse, ApiClientError> {
         self.post_json("/api/settings/set", req).await
+    }
+
+    /// Save settings with one HTTP attempt and require a complete HTTP 200 receipt.
+    pub async fn settings_set_once(
+        &self,
+        req: &SettingsSetRequest,
+    ) -> Result<SettingsSetResponse, ApiClientError> {
+        let request = self
+            .single_attempt_request(Method::POST, "/api/settings/set")
+            .await?;
+        let response = Self::send_with_expected_status(request.json(req), StatusCode::OK).await?;
+        let bytes = response.bytes().await?;
+        if bytes
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(b'{')
+        {
+            return Err(ApiClientError::Deserialize(serde::de::Error::custom(
+                "expected a settings receipt object",
+            )));
+        }
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     // ============================================================
@@ -924,6 +967,16 @@ impl GatewayClient {
         request: RequestBuilder,
         expected: StatusCode,
     ) -> Result<T, ApiClientError> {
+        Ok(Self::send_with_expected_status(request, expected)
+            .await?
+            .json()
+            .await?)
+    }
+
+    async fn send_with_expected_status(
+        request: RequestBuilder,
+        expected: StatusCode,
+    ) -> Result<Response, ApiClientError> {
         let response = Self::send_checked(request).await?;
         let status = response.status();
         if status != expected {
@@ -932,7 +985,7 @@ impl GatewayClient {
                 expected: expected.as_u16(),
             });
         }
-        Ok(response.json().await?)
+        Ok(response)
     }
 
     async fn memory_mutation(
@@ -940,9 +993,19 @@ impl GatewayClient {
         method: Method,
         path: &str,
     ) -> Result<RequestBuilder, ApiClientError> {
+        self.single_attempt_request(method, path).await
+    }
+
+    async fn single_attempt_request(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> Result<RequestBuilder, ApiClientError> {
         let http = self
-            .memory_writer
-            .get_or_try_init(|| async { memory_writer_builder(self.auth_headers.clone()).build() })
+            .single_attempt_writer
+            .get_or_try_init(|| async {
+                single_attempt_writer_builder(self.auth_headers.clone()).build()
+            })
             .await?;
         Ok(http.request(method, format!("{}{path}", self.base_url)))
     }
@@ -1017,6 +1080,64 @@ impl GatewayClient {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct RawSettingsDocument<'a> {
+    #[serde(borrow)]
+    values: &'a serde_json::value::RawValue,
+}
+
+fn check_settings_numbers(
+    raw: &serde_json::value::RawValue,
+    parsed: &serde_json::Value,
+    path: &mut Vec<String>,
+) -> Result<(), serde_json::Error> {
+    use serde_json::{Value, value::RawValue};
+
+    match parsed {
+        Value::Object(values) => {
+            let fields: std::collections::HashMap<String, &RawValue> =
+                serde_json::from_str(raw.get())?;
+            for (key, value) in values {
+                let Some(field) = fields.get(key) else {
+                    return Err(serde::de::Error::custom(
+                        "settings snapshot field is missing",
+                    ));
+                };
+                path.push(key.clone());
+                check_settings_numbers(field, value, path)?;
+                path.pop();
+            }
+        }
+        Value::Array(values) => {
+            let items: Vec<&RawValue> = serde_json::from_str(raw.get())?;
+            for (index, (item, value)) in items.into_iter().zip(values).enumerate() {
+                path.push(index.to_string());
+                check_settings_numbers(item, value, path)?;
+                path.pop();
+            }
+        }
+        Value::Number(number) if number.is_f64() => {
+            let text = raw.get();
+            let integer = !text.contains(['.', 'e', 'E']);
+            let wide_integer =
+                integer && text.parse::<i64>().is_err() && text.parse::<u64>().is_err();
+            // serde_json without float_roundtrip can round a decimal differently from f64::from_str.
+            if wide_integer || text.parse::<f64>().ok() != number.as_f64() {
+                let segments: Vec<_> = path
+                    .iter()
+                    .map(|key| key.replace('~', "~0").replace('/', "~1"))
+                    .collect();
+                let pointer = format!("/{}", segments.join("/"));
+                return Err(serde::de::Error::custom(format_args!(
+                    "a number in the settings snapshot cannot be represented exactly at {pointer:?}. Check this field before saving"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn check_memory_id(actual: i64, expected: Option<i64>) -> Result<(), ApiClientError> {
     if actual <= 0 || expected.is_some_and(|id| actual != id) {
         return Err(invalid_memory_response(
@@ -1036,7 +1157,7 @@ fn gateway_http_builder(headers: HeaderMap) -> ClientBuilder {
         .default_headers(headers)
 }
 
-fn memory_writer_builder(headers: HeaderMap) -> ClientBuilder {
+fn single_attempt_writer_builder(headers: HeaderMap) -> ClientBuilder {
     gateway_http_builder(headers)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -1244,11 +1365,11 @@ mod tests {
             MockGateway::start_with_delay(vec![(MEMORY_PATH, 200, "")], Duration::from_secs(5))
                 .await;
         let client = GatewayClient::new(&stub.url, Some("fixture-key")).unwrap();
-        let writer = memory_writer_builder(client.auth_headers.clone())
+        let writer = single_attempt_writer_builder(client.auth_headers.clone())
             .timeout(Duration::from_millis(400))
             .build()
             .unwrap();
-        client.memory_writer.set(writer).unwrap();
+        client.single_attempt_writer.set(writer).unwrap();
         let request = MemoryCreateRequest {
             summary: "fixture summary".into(),
             content: "fixture content".into(),

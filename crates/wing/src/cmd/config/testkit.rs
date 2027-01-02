@@ -12,8 +12,8 @@ use wing_api_client::models::{
 };
 
 use super::ConfigCommand;
-use super::SettingsApi;
 use super::execute;
+use super::{BatchSettingsApi, SettingsApi};
 
 // ------------------------------------------------------------
 // fixture：目录
@@ -312,6 +312,23 @@ impl SettingsApi for FakeBackend {
     async fn set(&self, req: &SettingsSetRequest) -> Result<SettingsSetResponse, ApiClientError> {
         self.captured.lock().unwrap().push(req.clone());
         self.set.clone().map_err(FakeError::to_api_error)
+    }
+}
+
+impl BatchSettingsApi for FakeBackend {
+    async fn schema_once(&self) -> Result<SettingsSchemaResponse, ApiClientError> {
+        self.schema().await
+    }
+
+    async fn get_once(&self) -> Result<SettingsGetResponse, ApiClientError> {
+        self.get().await
+    }
+
+    async fn set_once(
+        &self,
+        req: &SettingsSetRequest,
+    ) -> Result<SettingsSetResponse, ApiClientError> {
+        self.set(req).await
     }
 }
 

@@ -22,6 +22,16 @@ pub(super) trait SettingsApi {
     async fn set(&self, req: &SettingsSetRequest) -> Result<SettingsSetResponse, ApiClientError>;
 }
 
+/// Single-attempt requests for the batch CLI.
+pub(super) trait BatchSettingsApi: SettingsApi {
+    async fn schema_once(&self) -> Result<SettingsSchemaResponse, ApiClientError>;
+    async fn get_once(&self) -> Result<SettingsGetResponse, ApiClientError>;
+    async fn set_once(
+        &self,
+        req: &SettingsSetRequest,
+    ) -> Result<SettingsSetResponse, ApiClientError>;
+}
+
 impl SettingsApi for GatewayApiClient {
     async fn schema(&self) -> Result<SettingsSchemaResponse, ApiClientError> {
         self.settings_schema().await
@@ -37,5 +47,22 @@ impl SettingsApi for GatewayApiClient {
 
     async fn set(&self, req: &SettingsSetRequest) -> Result<SettingsSetResponse, ApiClientError> {
         self.settings_set(req).await
+    }
+}
+
+impl BatchSettingsApi for GatewayApiClient {
+    async fn schema_once(&self) -> Result<SettingsSchemaResponse, ApiClientError> {
+        self.settings_schema_once().await
+    }
+
+    async fn get_once(&self) -> Result<SettingsGetResponse, ApiClientError> {
+        self.settings_get_once().await
+    }
+
+    async fn set_once(
+        &self,
+        req: &SettingsSetRequest,
+    ) -> Result<SettingsSetResponse, ApiClientError> {
+        self.settings_set_once(req).await
     }
 }
