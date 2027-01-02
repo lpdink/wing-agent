@@ -190,7 +190,10 @@ fn test_btw_is_not_held_by_the_deferral_gates() {
     for (label, prepare) in [
         (
             "compacting",
-            Box::new(|app: &mut App| app.compacting = true) as Box<dyn Fn(&mut App)>,
+            Box::new(|app: &mut App| {
+                assert!(app.try_frontend_command("/compact"));
+                app.drain_intents();
+            }) as Box<dyn Fn(&mut App)>,
         ),
         (
             "snapshot pending",
@@ -904,7 +907,7 @@ fn test_the_compact_busy_toast_follows_which_escape_will_do() {
         toast.message,
         "Session is busy — press Esc to close /btw, then Esc to interrupt, then /compact"
     );
-    assert!(!app.compacting, "still refused");
+    assert!(app.compaction.is_none(), "still refused");
 }
 
 // ── /btw 的落地（`dispatch_aside`）──

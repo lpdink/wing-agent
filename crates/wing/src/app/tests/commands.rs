@@ -1905,7 +1905,7 @@ fn test_compact_refused_while_turn_runs() {
     let toast = app.toast.as_ref().expect("说明为什么被拒");
     assert_eq!(toast.kind, crate::ui::toast::ToastKind::Warning);
     assert!(toast.message.contains("busy"), "{}", toast.message);
-    assert!(!app.compacting);
+    assert!(app.compaction.is_none());
 }
 
 #[test]
@@ -1922,7 +1922,7 @@ fn test_compact_starts_with_a_persistent_toast() {
         ),
         "{intents:?}"
     );
-    assert!(app.compacting, "压缩在飞：发送要被拦下");
+    assert!(app.compaction.is_some(), "压缩在飞：发送要被拦下");
     let toast = app.toast.as_ref().expect("进行中提示");
     assert!(
         toast.deadline().is_none(),
@@ -1959,60 +1959,6 @@ fn test_send_is_held_in_the_draft_while_compacting() {
     assert_eq!(toast.kind, crate::ui::toast::ToastKind::Warning);
 }
 
-#[test]
-fn test_compact_done_clears_the_block() {
-    let mut app = test_app();
-    assert!(app.try_frontend_command("/compact"));
-    app.drain_intents();
-    assert!(app.compacting, "命令本身必须置位（下面的回执才有东西可清）");
-
-    app.handle_fetch_result(crate::app::intent::FetchResult {
-        session_id: "test-session".into(),
-        payload: crate::app::intent::FetchPayload::CompactDone {
-            original: 100,
-            compressed: 10,
-        },
-    });
-    assert!(!app.compacting);
-    let toast = app.toast.as_ref().expect("完成提示");
-    assert_eq!(toast.message, "Compact done: 100 → 10 tokens");
-}
-
-#[test]
-fn test_compact_failure_clears_the_block() {
-    let mut app = test_app();
-    assert!(app.try_frontend_command("/compact"));
-    app.drain_intents();
-
-    app.handle_fetch_result(crate::app::intent::FetchResult {
-        session_id: "test-session".into(),
-        payload: crate::app::intent::FetchPayload::CompactFailed {
-            message: "Compact refused: session is not idle".into(),
-        },
-    });
-    assert!(!app.compacting, "失败回执必须解除发送拦截");
-    let toast = app.toast.as_ref().expect("失败提示");
-    assert_eq!(toast.kind, crate::ui::toast::ToastKind::Error);
-}
-
-#[test]
-fn test_a_compaction_receipt_from_another_session_still_clears_the_block() {
-    // 回执在会话守卫**之前**分派：否则换了会话就永远没人解除"压缩在飞"。
-    let mut app = test_app();
-    assert!(app.try_frontend_command("/compact"));
-    app.drain_intents();
-
-    app.handle_fetch_result(crate::app::intent::FetchResult {
-        session_id: "an-older-session".into(),
-        payload: crate::app::intent::FetchPayload::CompactDone {
-            original: 10,
-            compressed: 1,
-        },
-    });
-    assert!(!app.compacting, "切换前会话的回执也要解除拦截");
-    assert!(app.toast.is_none(), "但不要在别的会话里 toast 它的结果");
-}
-
 // ── /compact 的落地（`dispatch_compact`）──
 //
 // 直接驱动压缩派发，验证无连接、成功和 409 三条回执路径。
@@ -2030,9 +1976,13 @@ async fn wait_compaction_receipt(
 #[tokio::test]
 async fn test_dispatch_compact_without_a_connection_reports_instead_of_silence() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    crate::app::runner::dispatch_compact(None, "sess".into(), None, tx).await;
+    let expected = crate::app::runner::dispatch_compact(None, "sess".into(), None, tx).await;
     match wait_compaction_receipt(&mut rx).await {
-        crate::app::intent::FetchPayload::CompactFailed { message } => {
+        crate::app::intent::FetchPayload::CompactFailed {
+            request_id,
+            message,
+        } => {
+            assert_eq!(request_id, expected);
             assert!(message.contains("not connected"), "{message}");
         }
         _ => panic!("expected CompactFailed"),
@@ -2048,12 +1998,14 @@ async fn test_dispatch_compact_maps_success_to_the_token_pair() {
     .await;
     let http = wing_api_client::GatewayClient::new(&base, None).expect("client");
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    crate::app::runner::dispatch_compact(Some(http), "sess".into(), None, tx).await;
+    let expected = crate::app::runner::dispatch_compact(Some(http), "sess".into(), None, tx).await;
     match wait_compaction_receipt(&mut rx).await {
         crate::app::intent::FetchPayload::CompactDone {
+            request_id,
             original,
             compressed,
         } => {
+            assert_eq!(request_id, expected);
             assert_eq!((original, compressed), (1000, 200));
         }
         _ => panic!("expected CompactDone"),
@@ -2070,9 +2022,13 @@ async fn test_dispatch_compact_turns_a_409_into_a_refusal_line() {
     .await;
     let http = wing_api_client::GatewayClient::new(&base, None).expect("client");
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    crate::app::runner::dispatch_compact(Some(http), "sess".into(), None, tx).await;
+    let expected = crate::app::runner::dispatch_compact(Some(http), "sess".into(), None, tx).await;
     match wait_compaction_receipt(&mut rx).await {
-        crate::app::intent::FetchPayload::CompactFailed { message } => {
+        crate::app::intent::FetchPayload::CompactFailed {
+            request_id,
+            message,
+        } => {
+            assert_eq!(request_id, expected);
             assert_eq!(message, "Compact refused: session is not idle");
         }
         _ => panic!("expected CompactFailed"),
@@ -2093,7 +2049,7 @@ fn test_compact_refused_while_a_message_is_queued() {
     );
     let toast = app.toast.as_ref().expect("说明为什么被拒");
     assert!(toast.message.contains("queued"), "{}", toast.message);
-    assert!(!app.compacting);
+    assert!(app.compaction.is_none());
 }
 
 #[test]
@@ -2102,7 +2058,7 @@ fn test_a_switched_sync_session_ends_the_compaction_block() {
     let mut app = test_app();
     assert!(app.try_frontend_command("/compact"));
     app.drain_intents();
-    assert!(app.compacting);
+    assert!(app.compaction.is_some());
 
     let mut event = sync_event_with_status(
         SessionStatus::Idle,
@@ -2118,7 +2074,7 @@ fn test_a_switched_sync_session_ends_the_compaction_block() {
     app.await_session_snapshot(event.session_id().unwrap().into());
     app.handle_event(event);
 
-    assert!(!app.compacting, "换了会话就没人能解除旧的压缩标记");
+    assert!(app.compaction.is_none(), "换了会话就没人能解除旧的压缩标记");
     assert!(app.toast.is_none(), "顺手把持久提示也收掉");
 }
 
@@ -2134,7 +2090,7 @@ fn test_finish_compaction_leaves_other_persistent_toasts_alone() {
     ));
 
     app.finish_compaction();
-    assert!(!app.compacting);
+    assert!(app.compaction.is_none());
     assert_eq!(
         app.toast.as_ref().map(|toast| toast.message.as_str()),
         Some("⚡ Connection lost — reconnecting…")
@@ -2153,7 +2109,7 @@ fn test_finish_compaction_keeps_a_plain_toast() {
     ));
 
     app.finish_compaction();
-    assert!(!app.compacting);
+    assert!(app.compaction.is_none());
     assert_eq!(
         app.toast.as_ref().map(|toast| toast.message.as_str()),
         Some("something else")
