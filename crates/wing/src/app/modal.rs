@@ -25,6 +25,7 @@ use super::App;
 use super::AppIntent;
 use super::commands::frontend_command;
 use super::commands::image_dropped_toast;
+use super::popup_state::{BRANCH_RESELECT, BranchCommand};
 use crate::shared::panels::ask::AskPanel;
 use crate::shared::panels::ask::PanelAction;
 use crate::shared::panels::picker::ModelPanel;
@@ -464,6 +465,9 @@ impl App {
             }
             KeyRoute::PopupNav => {
                 self.reset_quit_counter();
+                if key.code == crossterm::event::KeyCode::Enter && self.confirm_branch_selection() {
+                    return;
+                }
                 // The popup takes only its navigation keys; everything else
                 // falls through to the rungs below it.
                 if !self.handle_popup_key(key) {
@@ -476,7 +480,9 @@ impl App {
                 // 来自候选）。层视图的空层不是这个意思（没有参数可改，`←` 才是出口）：Enter 什么都不做。
                 if self.popup.active.is_must_select_empty() {
                     if key.code == crossterm::event::KeyCode::Enter {
-                        if !self.popup.active.session_level_view() {
+                        if let Some(status) = self.popup.branch_status().map(str::to_owned) {
+                            self.show_branch_feedback(status);
+                        } else if !self.popup.active.session_level_view() {
                             self.show_toast(Toast::warning(
                                 "No matching candidates — adjust the argument and select from the popup",
                                 std::time::Duration::from_secs(4),
@@ -749,6 +755,35 @@ impl App {
         // NOTE: editing the composer must NOT yank the view back to the
         // bottom — the composer is a fixed block, and the user may be
         // reading history (e.g. item 456 of a review) while typing.
+    }
+
+    fn confirm_branch_selection(&mut self) -> bool {
+        let ActivePopup::SubCommand { command, .. } = &self.popup.active else {
+            return false;
+        };
+        let Some(command) = BranchCommand::parse(command) else {
+            return false;
+        };
+        let draft = self.input.text();
+        let selection = parse_slash_input(&draft)
+            .filter(|(typed, _)| *typed == command.name())
+            .and_then(|_| self.popup.active.selected_name())
+            .and_then(|target| {
+                self.popup
+                    .select_branch(command, self.branch_session().ok()?, target)
+            });
+        let Some(selection) = selection else {
+            self.show_branch_feedback(BRANCH_RESELECT);
+            return true;
+        };
+        let intent = match command {
+            BranchCommand::Fork => AppIntent::ForkSession { selection },
+            BranchCommand::Rewind => AppIntent::RewindSession { selection },
+        };
+        self.input.clear();
+        self.popup.close_active();
+        self.push_intent(intent);
+        true
     }
 
     /// Handle popup navigation keys. Returns `true` if the key was consumed.

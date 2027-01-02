@@ -181,17 +181,7 @@ impl ActivePopup {
                     return None;
                 }
                 let rows = filter_candidates(candidates, args);
-                let count = rows.len();
-                let filter = args.to_string();
-                let mut state = SelectionState::new(count);
-                select_exact_match(&rows, args, &mut state);
-                *self = Self::SubCommand {
-                    command: cmd.to_string(),
-                    filter,
-                    rows,
-                    state,
-                    header: LevelHeader::default(),
-                };
+                self.show_candidate_rows(cmd, args, rows, LevelHeader::default());
                 return None;
             }
 
@@ -230,6 +220,46 @@ impl ActivePopup {
             state: SelectionState::new(count),
         };
         None
+    }
+
+    /// Project branch rows supplied by the current App popup, including its non-selectable status.
+    pub(crate) fn show_branch_candidates(
+        &mut self,
+        command: &str,
+        args: &str,
+        candidates: Result<&[(String, String)], &str>,
+    ) {
+        let (rows, header) = match candidates {
+            Ok(candidates) => {
+                let rows = filter_candidates(candidates, args);
+                let header = if rows.is_empty() {
+                    LevelHeader::status("No matching branch targets")
+                } else {
+                    LevelHeader::default()
+                };
+                (rows, header)
+            }
+            Err(status) => (Vec::new(), LevelHeader::status(status)),
+        };
+        self.show_candidate_rows(command, args, rows, header);
+    }
+
+    fn show_candidate_rows(
+        &mut self,
+        command: &str,
+        args: &str,
+        rows: Vec<SelectionRow>,
+        header: LevelHeader,
+    ) {
+        let mut state = SelectionState::new(rows.len());
+        select_exact_match(&rows, args, &mut state);
+        *self = Self::SubCommand {
+            command: command.to_owned(),
+            filter: args.to_owned(),
+            rows,
+            state,
+            header,
+        };
     }
 
     /// Get the popup height (0 if no popup).

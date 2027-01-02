@@ -143,23 +143,35 @@ fn test_unknown_commands_fall_through() {
 #[test]
 fn test_fork_produces_intent() {
     let mut app = test_app();
-    app.try_frontend_command("/fork uuid-123");
+    let text = "/fork uuid-123";
+    assert!(app.try_frontend_command(text));
+    assert!(app.drain_intents().is_empty());
+    let feedback = &app.toast.as_ref().unwrap().message;
+    assert!(feedback.contains("Usage: /fork") && feedback.contains("select a branch target"));
+    let open_id = open_branch_popup(&mut app, text, &[("uuid-123", "preview")], Some("uuid-123"));
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
     let intents = app.drain_intents();
     assert!(
-        intents.iter().any(
-            |i| matches!(i, AppIntent::ForkSession { target_uuid } if target_uuid == "uuid-123")
-        )
+        matches!(intents.as_slice(), [AppIntent::ForkSession { selection }]
+        if selection.target_uuid == "uuid-123" && selection.session_id == "test-session" && selection.open_id == open_id)
     );
 }
 
 #[test]
 fn test_rewind_produces_intent() {
     let mut app = test_app();
-    app.try_frontend_command("/rewind uuid-456");
+    let text = "/rewind uuid-456";
+    assert!(app.try_frontend_command(text));
+    assert!(app.drain_intents().is_empty());
+    let feedback = &app.toast.as_ref().unwrap().message;
+    assert!(feedback.contains("Usage: /rewind") && feedback.contains("select a branch target"));
+    let open_id = open_branch_popup(&mut app, text, &[("uuid-456", "preview")], Some("uuid-456"));
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
     let intents = app.drain_intents();
-    assert!(intents.iter().any(
-        |i| matches!(i, AppIntent::RewindSession { target_uuid } if target_uuid == "uuid-456")
-    ));
+    assert!(
+        matches!(intents.as_slice(), [AppIntent::RewindSession { selection }]
+        if selection.target_uuid == "uuid-456" && selection.session_id == "test-session" && selection.open_id == open_id)
+    );
 }
 
 #[test]
@@ -726,7 +738,7 @@ fn test_info_carries_model_id_and_provider_without_a_clearing_hack() {
 mod session_list {
     use crate::app::App;
     use crate::app::intent::AppIntent;
-    use crate::app::tests::support::key;
+    use crate::app::tests::support::{key, open_branch_popup};
     use crate::config::AppConfig;
     use crate::config::ThemePalette;
     use crate::shared::pinning::PIN_TAG;
@@ -1245,9 +1257,7 @@ mod session_list {
         // 字符照常进 composer（草稿变成 `/fork x`，面板块照旧由 `update_popup_from_input`
         // 重新判定）。
         let mut app = app();
-        app.popup.cache.branches = vec![("uuid-1".into(), "preview".into())];
-        app.input.set_text("/fork ");
-        app.update_popup_from_input();
+        open_branch_popup(&mut app, "/fork ", &[("uuid-1", "preview")], Some("uuid-1"));
         assert!(app.popup.active.is_active(), "前提：候选面板");
 
         app.handle_key(key(KeyCode::Char('x')));
@@ -1849,31 +1859,24 @@ fn test_opening_the_panel_with_an_empty_cache_waits_for_the_subscription() {
 
 #[test]
 fn test_a_panels_first_fetch_survives_a_running_turn() {
-    use crate::app::intent::AppIntent;
+    let mut app = test_app();
+    app.turn.working = true;
+    app.input.set_text("/fork ");
+    app.update_popup_from_input();
+    let (session_id, first_open_id) = only_branch_fetch(&mut app);
+    assert_eq!(session_id, "test-session");
+    app.handle_key(key(crossterm::event::KeyCode::Esc));
+    app.update_popup_from_input();
+    let (_, second_open_id) = only_branch_fetch(&mut app);
+    assert_ne!(first_open_id, second_open_id);
 
-    type Matcher = fn(&AppIntent) -> bool;
-    let cases: [(&str, Matcher); 2] = [
-        ("/fork ", |intent| {
-            matches!(intent, AppIntent::FetchBranches)
-        }),
-        ("/agents ", |intent| {
-            matches!(intent, AppIntent::FetchAgents)
-        }),
-    ];
-    for (input, expected) in cases {
-        let mut app = test_app();
-        app.turn.working = true;
-
-        app.input.set_text(input);
-        app.update_popup_from_input();
-        let intents = app.drain_intents();
-        assert_eq!(
-            intents.len(),
-            1,
-            "{input}: the first frame must be requested even while streaming, got {intents:?}"
-        );
-        assert!(expected(&intents[0]), "{input}: wrong resource {intents:?}");
-    }
+    app.input.set_text("/agents ");
+    app.update_popup_from_input();
+    let intents = app.drain_intents();
+    assert!(
+        matches!(intents.as_slice(), [AppIntent::FetchAgents]),
+        "{intents:?}"
+    );
 }
 
 // ── 手动压缩的交互守卫（准入 / 压缩中禁发 / 回执收口）──

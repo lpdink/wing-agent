@@ -67,6 +67,10 @@ impl Runner {
 
     async fn receive(&mut self) {
         let result = wait_for_receipt(&mut self.rx).await;
+        self.apply(result);
+    }
+
+    fn apply(&mut self, result: FetchResult) {
         apply_fetch_result(
             &mut self.app,
             &mut self.transport,
@@ -74,6 +78,25 @@ impl Runner {
             &self.tx,
             result,
         );
+    }
+
+    fn branch_fetch(&mut self, text: &str) -> AppIntent {
+        assert!(self.app.input.is_empty());
+        type_branch_command(&mut self.app, text);
+        let intents = self.app.drain_intents();
+        assert!(
+            matches!(intents.as_slice(), [AppIntent::FetchBranches { session_id, open_id }]
+            if self.app.session_id() == Some(session_id) && self.app.popup.branch_is_loading(session_id, *open_id)),
+            "{text}: {intents:?}",
+        );
+        intents.into_iter().next().unwrap()
+    }
+
+    async fn open_branch(&mut self, text: &str, target: &str) {
+        let intent = self.branch_fetch(text);
+        self.execute(intent).await;
+        self.receive().await;
+        assert_eq!(self.app.popup.active.selected_name(), Some(target));
     }
 
     async fn redraw(&mut self) -> String {
@@ -138,7 +161,11 @@ async fn draft_composer_dispatches_preview_directories_and_first_submission_then
             .any(|(agent, _)| agent == "review")
     );
     runner.execute(AppIntent::FetchInfo).await;
-    runner.execute(AppIntent::FetchBranches).await;
+    runner.flush().await;
+    type_branch_command(&mut runner.app, "/fork");
+    let intents = runner.app.drain_intents();
+    assert!(intents.is_empty(), "draft: {intents:?}");
+    close_branch_popup(&mut runner.app);
     runner.command("/think off").await;
     runner.receive().await;
     assert!(!runner.app.status.thinking);
@@ -215,8 +242,11 @@ async fn draft_composer_dispatches_preview_directories_and_first_submission_then
 
 #[tokio::test]
 async fn session_actions_use_the_active_id_and_project_success_or_gateway_rejection() {
-    let fail_info = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fail_info = Arc::new(AtomicBool::new(false));
+    let offer_refused = Arc::new(AtomicBool::new(false));
     let info_fault = fail_info.clone();
+    let refused_candidate = offer_refused.clone();
     let gateway = FakeGateway::start_with_session_handler(move |path, request| {
         let body = match path {
             "/api/session/info?session_id=test-session" if !info_fault.load(std::sync::atomic::Ordering::SeqCst) => json!({
@@ -225,7 +255,10 @@ async fn session_actions_use_the_active_id_and_project_success_or_gateway_reject
                 "context_stats":{"message_count":2,"total_tokens":14}, "system_prompt":"Session instructions",
             }),
             "/api/session/info?session_id=test-session" => return Some((503, r#"{"error":"unavailable","detail":"details busy"}"#.into())),
-            "/api/session/branches?session_id=test-session" => json!({"targets":[{"uuid":"anchor","content":"prior prompt"}]}),
+            "/api/session/branches?session_id=test-session" => {
+                let uuid = if refused_candidate.load(Ordering::SeqCst) { "refused" } else { "anchor" };
+                json!({"targets":[{"uuid":uuid,"content":"prior prompt"}]})
+            }
             "/api/session/update" if request["title"] == "refused" => return Some((400, r#"{"error":"bad_request","detail":"name rejected"}"#.into())),
             "/api/session/tag" if request.get("remove").is_some() => return Some((503, r#"{"error":"unavailable","detail":"tag service busy"}"#.into())),
             "/api/session/tag" => json!({"ok":true,"session_id":"test-session","tags":["pin"]}),
@@ -243,12 +276,10 @@ async fn session_actions_use_the_active_id_and_project_success_or_gateway_reject
     runner.receive().await;
     assert_eq!(runner.app.status.agent.as_deref(), Some("review"));
     assert_eq!(runner.app.status.total_tokens, 14);
-    runner.execute(AppIntent::FetchBranches).await;
-    runner.receive().await;
-    assert_eq!(
-        runner.app.popup.cache.branches,
-        [("anchor".into(), "prior prompt".into())]
-    );
+    runner.flush().await;
+    runner.open_branch("/fork", "anchor").await;
+    assert!(runner.redraw().await.contains("prior prompt"));
+    close_branch_popup(&mut runner.app);
     runner.command("/context").await;
     runner.receive().await;
     runner.command("/skills").await;
@@ -305,7 +336,9 @@ async fn session_actions_use_the_active_id_and_project_success_or_gateway_reject
     );
     runner.app.handle_key(key(KeyCode::Esc));
     runner.flush().await;
-    runner.command("/rewind anchor").await;
+    runner.open_branch("/rewind anchor", "anchor").await;
+    runner.app.handle_key(key(KeyCode::Enter));
+    runner.flush().await;
     assert!(
         runner
             .app
@@ -315,7 +348,10 @@ async fn session_actions_use_the_active_id_and_project_success_or_gateway_reject
             .message
             .contains("Session rewound")
     );
-    runner.command("/rewind refused").await;
+    offer_refused.store(true, Ordering::SeqCst);
+    runner.open_branch("/rewind refused", "refused").await;
+    runner.app.handle_key(key(KeyCode::Enter));
+    runner.flush().await;
     assert!(
         runner
             .app
@@ -325,7 +361,10 @@ async fn session_actions_use_the_active_id_and_project_success_or_gateway_reject
             .message
             .contains("anchor missing")
     );
-    runner.command("/fork anchor").await;
+    offer_refused.store(false, Ordering::SeqCst);
+    runner.open_branch("/fork anchor", "anchor").await;
+    runner.app.handle_key(key(KeyCode::Enter));
+    runner.flush().await;
     assert_eq!(runner.app.subscription_target(), Some("forked"));
     assert!(!runner.app.user_input_ready());
     runner.app.handle_event(switch_snapshot("forked"));
@@ -968,4 +1007,642 @@ async fn changing_session_or_resetting_the_draft_discards_unfinished_first_send_
         }
         assert!(runner.app.first_send.is_none());
     }
+}
+
+fn type_branch_command(app: &mut crate::app::App, text: &str) {
+    for ch in text.chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+}
+
+fn close_branch_popup(app: &mut crate::app::App) {
+    app.handle_key(key(KeyCode::Esc));
+    app.input.clear();
+    assert!(!app.popup.active.is_active());
+}
+
+async fn switch_branch_session(runner: &mut Runner, target: &str, ready: bool) {
+    use crate::app::runner::{Switch, adopt_new_session};
+
+    let old = runner.app.session_id().map(str::to_owned);
+    assert!(
+        adopt_new_session(
+            &mut runner.app,
+            runner.transport.as_ref().unwrap(),
+            old,
+            target.into(),
+            Switch::Resume,
+        )
+        .await
+    );
+    assert!(!runner.app.user_input_ready());
+    if ready {
+        runner.app.handle_event(switch_snapshot(target));
+        assert_eq!(runner.app.session_id(), Some(target));
+        assert!(runner.app.user_input_ready());
+        let intents = runner.app.drain_intents();
+        assert!(
+            intents.iter().all(|intent| matches!(
+                intent,
+                AppIntent::FetchInfo | AppIntent::SetTitle(_) | AppIntent::SetProgramStatus(_)
+            )),
+            "{intents:?}"
+        );
+    }
+}
+
+async fn branch_gateway() -> FakeGateway {
+    FakeGateway::start_with_replies(HashMap::from([
+        ("/api/session/subscribe", (200, "{}")),
+        ("/api/session/unsubscribe", (200, "{}")),
+        ("/api/session/branches?session_id=test-session", (200, r#"{"targets":[{"uuid":"a-1","content":"ALPHA"},{"uuid":"current","content":"(current)"}]}"#)),
+        ("/api/session/branches?session_id=target", (200, r#"{"targets":[{"uuid":"b-1","content":"BRAVO"},{"uuid":"current","content":"(current)"}]}"#)),
+        ("/api/session/rewind", (200, r#"{"ok":true}"#)),
+        ("/api/session/fork", (200, r#"{"session_id":"forked"}"#)),
+    ])).await
+}
+
+fn branch_gets(gateway: &FakeGateway, session: &str) -> usize {
+    let path = format!("/api/session/branches?session_id={session}");
+    gateway
+        .request_paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| **request == path)
+        .count()
+}
+
+fn branch_writes(gateway: &FakeGateway) -> Vec<(String, Value)> {
+    gateway
+        .session_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| matches!(path.as_str(), "/api/session/fork" | "/api/session/rewind"))
+        .cloned()
+        .collect()
+}
+
+async fn branch_picker_after_switch(command: &str, path: &str, session_key: &str) {
+    let gateway = branch_gateway().await;
+    let mut runner = Runner::connect(&gateway, test_app()).await;
+    type_branch_command(&mut runner.app, "/fork");
+    runner.flush().await;
+    runner.receive().await;
+    assert!(runner.redraw().await.contains("ALPHA"));
+    close_branch_popup(&mut runner.app);
+    switch_branch_session(&mut runner, "target", true).await;
+
+    type_branch_command(&mut runner.app, command);
+    let intents = runner.app.drain_intents();
+    let issued_query = intents
+        .iter()
+        .any(|intent| matches!(intent, AppIntent::FetchBranches { .. }));
+    let first = runner.redraw().await;
+    for intent in intents {
+        assert!(matches!(intent, AppIntent::FetchBranches { .. }));
+        runner.execute(intent).await;
+    }
+    if issued_query {
+        runner.receive().await;
+    }
+    let ready = runner.redraw().await;
+    runner.app.handle_key(key(KeyCode::Enter));
+    runner.flush().await;
+    let get_count = branch_gets(&gateway, "target");
+    assert_eq!(
+        (
+            get_count,
+            first.contains("ALPHA"),
+            ready.contains("ALPHA"),
+            ready.contains("BRAVO"),
+            branch_writes(&gateway)
+        ),
+        (
+            1,
+            false,
+            false,
+            true,
+            vec![(
+                path.into(),
+                json!({(session_key):"target","target_uuid":"b-1"})
+            )]
+        ),
+        "{command}",
+    );
+    assert!(gateway.frames().is_empty());
+}
+
+#[tokio::test]
+async fn fork_picker_only_shows_and_submits_the_new_session() {
+    branch_picker_after_switch("/fork", "/api/session/fork", "source_session_id").await;
+}
+
+#[tokio::test]
+async fn rewind_picker_only_shows_and_submits_the_new_session() {
+    branch_picker_after_switch("/rewind", "/api/session/rewind", "session_id").await;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterBranchConfirmation {
+    KeepSession,
+    AwaitSnapshot,
+    SwitchSession,
+    ReturnToSession,
+    Reconnect,
+}
+
+async fn check_delayed_branch_confirmation(command: &str, path: &str, session_key: &str) {
+    use AfterBranchConfirmation::*;
+
+    for change in [
+        KeepSession,
+        AwaitSnapshot,
+        SwitchSession,
+        ReturnToSession,
+        Reconnect,
+    ] {
+        let gateway = branch_gateway().await;
+        let mut runner = Runner::connect(&gateway, test_app()).await;
+        runner.open_branch(command, "a-1").await;
+        runner.app.handle_key(key(KeyCode::Enter));
+        let intents = runner.app.drain_intents();
+        let selection = match (command, intents.as_slice()) {
+            ("/fork", [AppIntent::ForkSession { selection }])
+            | ("/rewind", [AppIntent::RewindSession { selection }]) => selection,
+            _ => panic!("{command} {change:?}: {intents:?}"),
+        };
+        assert_eq!(selection.session_id, "test-session");
+        assert_eq!(selection.target_uuid, "a-1");
+        assert!(!runner.app.popup.active.is_active());
+        assert!(runner.app.input.is_empty());
+        assert!(branch_writes(&gateway).is_empty());
+
+        match change {
+            KeepSession => {}
+            AwaitSnapshot => switch_branch_session(&mut runner, "target", false).await,
+            SwitchSession => switch_branch_session(&mut runner, "target", true).await,
+            ReturnToSession => {
+                switch_branch_session(&mut runner, "target", true).await;
+                switch_branch_session(&mut runner, "test-session", true).await;
+            }
+            Reconnect => {
+                runner.app.set_connected(false);
+                runner.app.set_connected(true);
+            }
+        }
+        runner.execute(intents.into_iter().next().unwrap()).await;
+        let expected = if change == KeepSession {
+            vec![(
+                path.into(),
+                json!({(session_key):"test-session", "target_uuid":"a-1"}),
+            )]
+        } else {
+            assert!(
+                runner
+                    .app
+                    .toast
+                    .as_ref()
+                    .unwrap()
+                    .message
+                    .contains("select again")
+            );
+            Vec::new()
+        };
+        assert_eq!(branch_writes(&gateway), expected, "{command} {change:?}");
+        assert!(gateway.frames().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fork_confirmation_survives_closing_the_picker_and_expires_on_switch() {
+    check_delayed_branch_confirmation("/fork", "/api/session/fork", "source_session_id").await;
+}
+
+#[tokio::test]
+async fn rewind_confirmation_survives_closing_the_picker_and_expires_on_switch() {
+    check_delayed_branch_confirmation("/rewind", "/api/session/rewind", "session_id").await;
+}
+
+#[tokio::test]
+async fn branch_filter_uses_one_slow_request_and_current_can_be_selected() {
+    const BRANCHES: &str = "/api/session/branches?session_id=test-session";
+    let gateway = FakeGateway::start_with_replies(HashMap::from([
+        (BRANCHES, (200, r#"{"targets":[{"uuid":"abc-1","content":"abc first"},{"uuid":"current","content":"(current)"}]}"#)),
+        ("/api/session/rewind", (200, r#"{"ok":true}"#)),
+    ])).await;
+    let release = gateway.pause(BRANCHES);
+    let mut runner = Runner::connect(&gateway, test_app()).await;
+    let intent = runner.branch_fetch("/rewind");
+    runner.execute(intent).await;
+    gateway.wait_request(BRANCHES).await;
+    type_branch_command(&mut runner.app, " abc");
+    assert!(runner.app.drain_intents().is_empty());
+    let frame = runner.redraw().await;
+    assert!(frame.contains("Loading branch targets"));
+    runner.app.handle_key(key(KeyCode::Enter));
+    assert_eq!(runner.app.input.text(), "/rewind abc");
+    assert!(runner.app.drain_intents().is_empty());
+    assert!(branch_writes(&gateway).is_empty());
+    assert!(gateway.frames().is_empty());
+    assert_eq!(branch_gets(&gateway, "test-session"), 1);
+
+    release.notify_one();
+    runner.receive().await;
+    let frame = runner.redraw().await;
+    assert!(frame.contains("abc first"));
+    assert_eq!(runner.app.popup.active.selected_name(), Some("abc-1"));
+    assert!(!frame.contains("(current)"));
+    for _ in 0..3 {
+        runner.app.handle_key(key(KeyCode::Backspace));
+    }
+    for code in [KeyCode::Down, KeyCode::Tab] {
+        runner.app.handle_key(key(code));
+    }
+    assert_eq!(runner.app.input.text(), "/rewind current");
+    assert!(runner.app.drain_intents().is_empty());
+    runner.app.handle_key(key(KeyCode::Enter));
+    runner.flush().await;
+    assert_eq!(
+        branch_writes(&gateway),
+        [(
+            "/api/session/rewind".into(),
+            json!({"session_id":"test-session", "target_uuid":"current"})
+        )]
+    );
+    assert_eq!(branch_gets(&gateway, "test-session"), 1);
+    assert!(gateway.frames().is_empty());
+}
+
+#[tokio::test]
+async fn unavailable_branch_picker_never_uses_unowned_rows_or_dispatches_while_waiting() {
+    let gateway = branch_gateway().await;
+    let mut runner = Runner::connect(&gateway, test_app()).await;
+    runner.app.popup.cache.branches = vec![("stale".into(), "OLD UNOWNED ROW".into())];
+    let intent = runner.branch_fetch("/fork");
+    let frame = runner.redraw().await;
+    assert!(!frame.contains("OLD UNOWNED ROW"));
+    assert_eq!(runner.app.popup.active.selected_name(), None);
+    runner.app.handle_key(key(KeyCode::Enter));
+    assert!(runner.app.drain_intents().is_empty());
+
+    switch_branch_session(&mut runner, "target", false).await;
+    assert!(
+        runner
+            .redraw()
+            .await
+            .contains("Waiting for session history")
+    );
+    runner.app.handle_key(key(KeyCode::Enter));
+    assert!(runner.app.drain_intents().is_empty());
+    runner.app.reset_to_draft();
+    assert!(!runner.app.popup.active.is_active());
+    runner.execute(intent).await;
+    let frame = runner.redraw().await;
+    assert!(!frame.contains("OLD UNOWNED ROW") && !frame.contains("ALPHA"));
+    assert_eq!(branch_gets(&gateway, "test-session"), 0);
+    assert_eq!(branch_gets(&gateway, "target"), 0);
+    assert!(branch_writes(&gateway).is_empty());
+    assert!(gateway.frames().is_empty());
+}
+
+#[tokio::test]
+async fn a_branch_reply_from_a_previous_session_or_opening_cannot_replace_current_rows() {
+    for return_to_a in [false, true] {
+        let gateway = branch_gateway().await;
+        let mut runner = Runner::connect(&gateway, test_app()).await;
+        let first = runner.branch_fetch("/fork");
+        runner.execute(first).await;
+        let old = wait_for_receipt(&mut runner.rx).await;
+        close_branch_popup(&mut runner.app);
+        switch_branch_session(&mut runner, "target", true).await;
+        let (target, content) = if return_to_a {
+            switch_branch_session(&mut runner, "test-session", true).await;
+            ("current", "(current)")
+        } else {
+            ("b-1", "BRAVO")
+        };
+        let text = format!("/rewind {target}");
+        let fresh = runner.branch_fetch(&text);
+        runner.apply(old);
+        let frame = runner.redraw().await;
+        assert!(frame.contains("Loading branch targets"));
+        assert!(!frame.contains("ALPHA"));
+        runner.execute(fresh).await;
+        runner.receive().await;
+        assert!(runner.redraw().await.contains(content));
+        assert_eq!(runner.app.popup.active.selected_name(), Some(target));
+        assert!(branch_writes(&gateway).is_empty());
+        assert!(gateway.frames().is_empty());
+    }
+}
+
+fn branch_targets(session_id: Option<&str>, rows: &[(&str, &str)]) -> crate::protocol::WingEvent {
+    use crate::protocol::{BranchTargetInfo, EventMeta, WingEvent};
+
+    WingEvent::BranchTargets {
+        targets: rows
+            .iter()
+            .map(|&(uuid, content)| BranchTargetInfo {
+                uuid: uuid.into(),
+                content: content.into(),
+                role: "user".into(),
+            })
+            .collect(),
+        meta: EventMeta {
+            session_id: session_id.map(str::to_owned),
+            created_at: String::new(),
+            request_id: "fixture".into(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn only_the_open_session_accepts_pushed_branch_targets_and_the_get_cannot_overwrite_them() {
+    let gateway = branch_gateway().await;
+    let mut runner = Runner::connect(&gateway, test_app()).await;
+    let intent = runner.branch_fetch("/fork");
+    runner.execute(intent).await;
+    let reply = wait_for_receipt(&mut runner.rx).await;
+    for session in [Some("target"), None] {
+        runner
+            .app
+            .handle_event(branch_targets(session, &[("ws-1", "PUSHED CANDIDATE")]));
+        assert!(runner.redraw().await.contains("Loading branch targets"));
+    }
+    runner.app.handle_event(branch_targets(
+        Some("test-session"),
+        &[("ws-1", "PUSHED CANDIDATE")],
+    ));
+    assert!(runner.redraw().await.contains("PUSHED CANDIDATE"));
+    runner.apply(reply);
+    assert_eq!(runner.app.popup.active.selected_name(), Some("ws-1"));
+    assert!(!runner.redraw().await.contains("ALPHA"));
+    close_branch_popup(&mut runner.app);
+    runner.app.handle_event(branch_targets(
+        Some("test-session"),
+        &[("ws-1", "PUSHED CANDIDATE")],
+    ));
+    assert!(!runner.redraw().await.contains("PUSHED CANDIDATE"));
+    runner.open_branch("/fork", "a-1").await;
+    assert_eq!(branch_gets(&gateway, "test-session"), 2);
+    assert!(branch_writes(&gateway).is_empty());
+    assert!(gateway.frames().is_empty());
+}
+
+#[tokio::test]
+async fn branch_failure_is_visible_and_only_a_reopen_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let query_count = AtomicUsize::new(0);
+    let gateway = FakeGateway::start_with_session_handler(move |path, _| {
+        assert_eq!(path, "/api/session/branches?session_id=target");
+        match query_count.fetch_add(1, Ordering::SeqCst) {
+            0 => Some((503, r#"{"detail":"branches unavailable"}"#.into())),
+            1 => Some((200, r#"{"targets":[{"uuid":"b-1","content":"BRAVO"}]}"#.into())),
+            _ => Some((200, r#"{"targets":[{"uuid":"b-1","content":"BRAVO"},{"uuid":"b-2","content":"NEW BRAVO"}]}"#.into())),
+        }
+    }).await;
+    let mut runner = Runner::connect(
+        &gateway,
+        crate::app::App::new("target".into(), crate::config::AppConfig::default(), None),
+    )
+    .await;
+    let intent = runner.branch_fetch("/rewind missing");
+    runner.execute(intent).await;
+    runner.receive().await;
+    let frame = runner.redraw().await;
+    assert!(frame.contains("Branch targets failed") && frame.contains("Esc and reopen to retry"));
+    assert!(frame.contains("503"));
+    runner.app.handle_key(key(KeyCode::Enter));
+    assert_eq!(runner.app.input.text(), "/rewind missing");
+    assert!(runner.app.drain_intents().is_empty());
+    assert_eq!(branch_gets(&gateway, "target"), 1);
+    close_branch_popup(&mut runner.app);
+    runner.open_branch("/rewind", "b-1").await;
+    assert!(runner.redraw().await.contains("BRAVO"));
+    type_branch_command(&mut runner.app, " missing");
+    runner.app.handle_key(key(KeyCode::Enter));
+    assert!(runner.redraw().await.contains("No matching branch targets"));
+    assert_eq!(branch_gets(&gateway, "target"), 2);
+    close_branch_popup(&mut runner.app);
+    runner.open_branch("/rewind b-2", "b-2").await;
+    assert!(runner.redraw().await.contains("NEW BRAVO"));
+    assert_eq!(branch_gets(&gateway, "target"), 3);
+    assert!(branch_writes(&gateway).is_empty());
+    assert!(gateway.frames().is_empty());
+}
+
+#[tokio::test]
+async fn esc_drops_late_branch_success_and_failure_and_reopen_accepts_only_its_own_reply() {
+    for replies in [
+        HashMap::from([(
+            "/api/session/branches?session_id=test-session",
+            (
+                200,
+                r#"{"targets":[{"uuid":"old","content":"OLD CANDIDATE"}]}"#,
+            ),
+        )]),
+        HashMap::from([(
+            "/api/session/branches?session_id=test-session",
+            (503, r#"{"detail":"late error"}"#),
+        )]),
+    ] {
+        let gateway = FakeGateway::start_with_replies(replies).await;
+        let mut runner = Runner::connect(&gateway, test_app()).await;
+        let first = runner.branch_fetch("/fork");
+        runner.execute(first).await;
+        let old = wait_for_receipt(&mut runner.rx).await;
+        let first_open = match &old.payload {
+            crate::app::intent::FetchPayload::Branches { open_id, .. } => *open_id,
+            _ => panic!("expected branch response"),
+        };
+        runner.app.handle_key(key(KeyCode::Esc));
+        assert_eq!(runner.app.input.text(), "/fork");
+        runner.apply(old);
+        let closed = runner.redraw().await;
+        assert!(!closed.contains("OLD CANDIDATE") && !closed.contains("Branch targets failed"));
+        assert!(!runner.app.popup.active.is_active());
+        assert!(runner.app.toast.is_none());
+        runner.app.handle_key(key(KeyCode::Enter));
+        let intents = runner.app.drain_intents();
+        assert!(
+            matches!(intents.as_slice(), [AppIntent::FetchBranches { session_id, open_id }]
+            if session_id == "test-session" && *open_id != first_open)
+        );
+        assert_eq!(runner.app.input.text(), "/fork");
+        assert!(runner.app.popup.active.is_active());
+        assert!(runner.app.toast.is_none());
+        runner.execute(intents.into_iter().next().unwrap()).await;
+        runner.receive().await;
+        assert_eq!(branch_gets(&gateway, "test-session"), 2);
+        assert!(branch_writes(&gateway).is_empty());
+        assert!(gateway.frames().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_disconnected_branch_picker_shows_why_and_can_reopen_after_reconnect() {
+    let gateway = branch_gateway().await;
+    let mut runner = Runner::connect(&gateway, test_app()).await;
+    let intent = runner.branch_fetch("/fork");
+    runner.execute(intent).await;
+    let reply = wait_for_receipt(&mut runner.rx).await;
+    runner.app.set_connected(false);
+    runner.apply(reply);
+    let frame = runner.redraw().await;
+    assert!(frame.contains("unavailable offline"));
+    assert!(!frame.contains("ALPHA"));
+    runner.app.handle_key(key(KeyCode::Enter));
+    assert!(runner.app.drain_intents().is_empty());
+    assert_eq!(branch_gets(&gateway, "test-session"), 1);
+    close_branch_popup(&mut runner.app);
+    runner.app.set_connected(true);
+    runner.open_branch("/fork", "a-1").await;
+    assert_eq!(branch_gets(&gateway, "test-session"), 2);
+    assert!(branch_writes(&gateway).is_empty());
+    assert!(gateway.frames().is_empty());
+}
+
+#[tokio::test]
+async fn branch_query_without_transport_finishes_loading() {
+    let gateway = branch_gateway().await;
+    let mut runner = Runner::connect(&gateway, test_app()).await;
+    let intent = runner.branch_fetch("/fork");
+    runner.transport = None;
+    runner.execute(intent).await;
+    let frame = runner.redraw().await;
+    assert!(frame.contains("Branch targets failed") && frame.contains("Gateway disconnected"));
+    assert_eq!(branch_gets(&gateway, "test-session"), 0);
+    assert!(branch_writes(&gateway).is_empty());
+}
+
+#[tokio::test]
+async fn branch_updates_draw_before_the_next_confirmation() {
+    for (command, path, session_key) in [
+        ("/fork", "/api/session/fork", "source_session_id"),
+        ("/rewind", "/api/session/rewind", "session_id"),
+    ] {
+        let gateway = branch_gateway().await;
+        let mut runner = Runner::connect(&gateway, test_app()).await;
+        let intent = runner.branch_fetch(command);
+        runner.execute(intent).await;
+        assert!(runner.redraw().await.contains("Loading branch targets"));
+        runner.app.last_draw = std::time::Instant::now() + Duration::from_secs(1);
+        runner.receive().await;
+        runner.app.mark_dirty();
+        assert!(
+            runner.app.should_draw_now(),
+            "{command}: first candidates need an immediate frame"
+        );
+        assert!(runner.redraw().await.contains("ALPHA"));
+        runner.app.handle_key(key(KeyCode::Down));
+        assert_eq!(runner.app.popup.active.selected_name(), Some("current"));
+        runner.redraw().await;
+
+        runner.app.update_popup();
+        runner.app.handle_event(branch_targets(
+            Some("test-session"),
+            &[("a-1", "ALPHA"), ("current", "(current)")],
+        ));
+        assert_eq!(runner.app.popup.active.selected_name(), Some("current"));
+        runner.app.should_draw_now();
+        runner.app.handle_event(branch_targets(
+            Some("test-session"),
+            &[("a-2", "REPLACEMENT")],
+        ));
+        runner.app.mark_dirty();
+        assert!(
+            runner.app.should_draw_now(),
+            "{command}: the replacement must be shown before Enter"
+        );
+        assert!(runner.redraw().await.contains("REPLACEMENT"));
+        runner.app.handle_key(key(KeyCode::Enter));
+        runner.flush().await;
+        assert_eq!(
+            branch_writes(&gateway),
+            [(
+                path.into(),
+                json!({(session_key):"test-session", "target_uuid":"a-2"})
+            )]
+        );
+        assert_eq!(branch_gets(&gateway, "test-session"), 1);
+        assert!(gateway.frames().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn branch_reply_during_the_model_picker_is_visible_after_esc() {
+    const BRANCHES: &str = "/api/session/branches?session_id=test-session";
+    for (status, body, expected) in [
+        (
+            503,
+            r#"{"detail":"branches unavailable"}"#,
+            "Esc and reopen to retry",
+        ),
+        (
+            200,
+            r#"{"targets":[{"uuid":"abc-1","content":"BRANCH READY"}]}"#,
+            "BRANCH READY",
+        ),
+    ] {
+        let gateway = FakeGateway::start_with_replies(HashMap::from([
+            ("/api/models", (200, r#"{"providers":[{"provider":"fixture","models":[{"id":"fixture-id","name":"fixture-model"}]}]}"#)),
+            (BRANCHES, (status, body)),
+        ])).await;
+        let release = gateway.pause(BRANCHES);
+        let mut runner = Runner::connect(&gateway, test_app()).await;
+        runner.command("/model").await;
+        assert!(runner.app.model_panel.is_none());
+        let intent = runner.branch_fetch("/fork abc");
+        runner.execute(intent).await;
+        gateway.wait_request(BRANCHES).await;
+        runner.receive().await;
+        assert!(runner.app.model_panel.is_some());
+        release.notify_one();
+        runner.receive().await;
+        runner.app.handle_key(key(KeyCode::Esc));
+        assert!(runner.app.model_panel.is_none());
+        let frame = runner.redraw().await;
+        assert!(frame.contains(expected), "missing {expected:?} in {frame}");
+        assert!(!frame.contains("Loading branch targets"));
+        assert_eq!(runner.app.input.text(), "/fork abc");
+        assert_eq!(branch_gets(&gateway, "test-session"), 1);
+        assert!(branch_writes(&gateway).is_empty());
+        assert!(gateway.frames().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn changing_branch_commands_starts_a_new_query_and_an_empty_reply_finishes_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let subsequent = AtomicBool::new(false);
+    let gateway = FakeGateway::start_with_session_handler(move |path, _| {
+        assert_eq!(path, "/api/session/branches?session_id=test-session");
+        let body = if subsequent.swap(true, Ordering::SeqCst) {
+            r#"{"targets":[]}"#
+        } else {
+            r#"{"targets":[{"uuid":"old","content":"PREVIOUS OPENING"}]}"#
+        };
+        Some((200, body.into()))
+    })
+    .await;
+    let mut runner = Runner::connect(&gateway, test_app()).await;
+    let intent = runner.branch_fetch("/fork");
+    runner.execute(intent).await;
+    let old = wait_for_receipt(&mut runner.rx).await;
+    runner.app.input.set_text("/rewind");
+    runner.app.update_popup_from_input();
+    runner.apply(old);
+    let frame = runner.redraw().await;
+    assert!(frame.contains("Loading branch targets"));
+    assert!(!frame.contains("PREVIOUS OPENING"));
+    runner.receive().await;
+    type_branch_command(&mut runner.app, " a");
+    runner.app.handle_key(key(KeyCode::Enter));
+    assert!(runner.app.drain_intents().is_empty());
+    assert!(runner.redraw().await.contains("No matching branch targets"));
+    assert_eq!(branch_gets(&gateway, "test-session"), 2);
+    assert!(branch_writes(&gateway).is_empty());
+    assert!(gateway.frames().is_empty());
 }

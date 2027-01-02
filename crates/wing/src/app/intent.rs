@@ -13,6 +13,7 @@ use wing_api_client::models::{
     SessionListSnapshot, SettingsGetResponse, SettingsSchemaResponse, SettingsSetResponse,
 };
 
+use super::popup_state::BranchSelection;
 use crate::util::image_compress::CompressOptions;
 use crate::util::image_compress::CompressedImage;
 
@@ -39,7 +40,10 @@ pub enum FetchPayload {
         directory: GatewayDirectory,
     },
     /// Branch targets for fork/rewind.
-    Branches(BranchesResponse),
+    Branches {
+        open_id: u64,
+        result: Result<BranchesResponse, String>,
+    },
     /// Session list.
     SessionListWatch {
         generation: u64,
@@ -215,7 +219,7 @@ pub enum AppIntent {
     ResumeSession { session_id: String },
 
     /// Fork from a branch target via HTTP API.
-    ForkSession { target_uuid: String },
+    ForkSession { selection: BranchSelection },
 
     /// Persist a completed sidebar resize in the local TUI config.
     SaveSidebarWidth { width: u16 },
@@ -240,7 +244,7 @@ pub enum AppIntent {
     FetchModels,
 
     /// Fetch branch targets via HTTP API for popup candidates.
-    FetchBranches,
+    FetchBranches { session_id: String, open_id: u64 },
 
     /// Fetch available agent template list via HTTP API for popup candidates.
     FetchAgents,
@@ -280,7 +284,7 @@ pub enum AppIntent {
     RefreshSession,
 
     /// Rewind the session to a specific message via HTTP API.
-    RewindSession { target_uuid: String },
+    RewindSession { selection: BranchSelection },
 
     /// Reload system configuration via HTTP API.
     ReloadSystem,

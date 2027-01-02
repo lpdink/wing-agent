@@ -1065,9 +1065,7 @@ fn test_other_panels_keep_their_key_routing() {
 
     // 其它候选面板（`/fork` 等）：`→` 不是它们的，也不是层视图的。
     let mut app = test_app();
-    app.popup.cache.branches = vec![("uuid-1".into(), "preview".into())];
-    app.input.set_text("/fork ");
-    app.update_popup_from_input();
+    open_branch_popup(&mut app, "/fork ", &[("uuid-1", "preview")], Some("uuid-1"));
     assert!(!app.popup.active.session_level_view());
     assert_eq!(app.route_key(&key(KeyCode::Right)), KeyRoute::PopupNav);
     assert_eq!(app.route_key(&key(KeyCode::Left)), KeyRoute::PopupNav);

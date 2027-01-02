@@ -135,6 +135,8 @@ impl App {
         self.view = SessionView::Draft(Box::new(Draft::new(self.launch_workspace.clone())));
         self.clear_ask_state();
         self.close_model_panel();
+        self.popup
+            .invalidate_branch_session(super::popup_state::BRANCH_NO_SESSION);
         self.popup.close_active();
         self.cancel_selection();
         self.chat.clear();
