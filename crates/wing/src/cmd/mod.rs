@@ -800,6 +800,11 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if let Err(error) = cli.input_format.parse::<crate::stdio::InputFormat>() {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+
     match cli.command {
         Some(cmd) => match cmd {
             Command::Tui {
