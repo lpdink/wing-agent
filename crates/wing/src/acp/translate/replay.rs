@@ -9,7 +9,7 @@
 //!
 //! | 输入 | 输出 |
 //! |------|------|
-//! | `role=user` | `UserMessageChunk(Text)` |
+//! | `role=user` | `UserMessageChunk(Text)`，附图片标签 |
 //! | `role=assistant` | `reasoning_content` → `AgentThoughtChunk`；`content` → `AgentMessageChunk`；`tool_calls[]` → `ToolCall`（创建，in_progress） |
 //! | `role=tool` | 该 `tool_call_id` 的 `ToolCallUpdate`（completed / failed + content） |
 //! | `role=system` / 其它 / 解码失败 | 跳过（debug） |
@@ -79,7 +79,7 @@ fn message_updates(cards: &mut ToolCards, value: &serde_json::Value) -> Vec<Sess
         }
     };
     match message.role.as_str() {
-        "user" => super::user_chunk(&message.content),
+        "user" => super::user_chunk_with_media(&message.content, &message.media),
         "assistant" => assistant_updates(cards, &message),
         "tool" => tool_updates(cards, &message),
         role => {
