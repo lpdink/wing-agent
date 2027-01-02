@@ -90,7 +90,9 @@ pub struct Cli {
     #[arg(long = "tag", value_delimiter = ',')]
     pub tag: Vec<String>,
 
-    /// Resume an existing session by ID.
+    /// Resume an existing session by ID in stdio mode.
+    ///
+    /// Use `wing -r <SID> -p <TEXT>` for stdio or `wing run -r <SID> -p <TEXT>` for dispatch.
     #[arg(short = 'r', long = "resume")]
     pub resume: Option<String>,
 
@@ -785,15 +787,18 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         return dispatch_stdio(cli).await;
     }
 
-    // 五条「放错位置的顶层旗标」闸门，**数组顺序即检查顺序**。这些旗标只服务 stdio 模式，但必须定义在
-    // 顶层 `Cli` 上——否则 stdio 的参数过滤器会静默丢掉它们；放在子命令之前 clap 照样接受却没人读，所以
-    // 一律响亮拒绝（退出码 1）：`--tag` / `--session-id` / `--include-partial-messages` 等五条。
+    // 保留错位参数的检查顺序。非 stdio 路径没有消费这些顶层旗标的入口。
     let misplaced = [
         misplaced_global_tag_error(&cli.tag),
         misplaced_session_id_error(cli.session_id.as_deref()),
         misplaced_include_partial_messages_error(cli.include_partial_messages),
         misplaced_tool_call_id_error(cli.tool_call_id.as_deref()),
         misplaced_agent_error(cli.agent.as_deref()),
+        cli.resume.is_some().then(|| {
+            "top-level -r/--resume only applies to stdio mode. Use `wing -r <SID> -p <TEXT>` \
+             for stdio or `wing run -r <SID> -p <TEXT>` for dispatch."
+                .to_owned()
+        }),
     ];
     if let Some(message) = misplaced.into_iter().flatten().next() {
         eprintln!("wing error: {message}");
