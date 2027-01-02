@@ -512,6 +512,17 @@ pub fn is_exact_session_match(candidates: &[SessionCandidate], args: &str) -> bo
     candidates.iter().any(|c| c.id.to_lowercase() == args_lower)
 }
 
+/// State of the template lookup when there are no cached candidates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgentDirectoryState {
+    #[default]
+    Idle,
+    Loading,
+    Empty,
+    Failed(&'static str),
+    Offline,
+}
+
 /// A session candidate for the `/session`、`/ss` popup.
 ///
 /// Carries everything needed for the two-line render (status icon + workspace +
@@ -542,8 +553,9 @@ pub struct CandidateCache {
     pub sessions_offline: bool,
     /// Branch targets from HTTP GET /api/session/branches or WS BranchTargetsEvent.
     pub branches: Vec<(String, String)>,
-    /// Agent list from HTTP GET /api/agents. Description is empty.
+    /// Agent list from HTTP GET /api/agents, cleared when the gateway disconnects.
     pub agents: Vec<(String, String)>,
+    pub agent_directory: AgentDirectoryState,
     /// Copy candidates (local-only). `(1-based index, first-line preview)`.
     pub copies: Vec<(String, String)>,
 }
@@ -553,7 +565,6 @@ impl CandidateCache {
         // commands 不清空——来自 gateway 的全局命令列表，不随 session 变化
         self.invalidate_sessions();
         self.branches.clear();
-        self.agents.clear();
         self.copies.clear();
     }
 

@@ -26,7 +26,7 @@ pub enum SendOutcome {
 pub enum GatewayDirectory {
     Commands(CommandsResponse),
     Models(ModelsResponse),
-    Agents(AgentsResponse),
+    Agents(Result<AgentsResponse, wing_api_client::ApiClientError>),
 }
 
 /// Payload of a background fetch result.

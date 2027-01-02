@@ -429,9 +429,46 @@ impl App {
         )
     }
 
-    /// Handle a terminal key event.
+    #[cfg(test)]
     pub(super) fn handle_key(&mut self, key: crossterm::event::KeyEvent) {
-        match self.route_key(&key) {
+        self.handle_key_at(key, std::time::Instant::now());
+    }
+
+    /// Handle a key using its capture time, before any queuing behind a gateway receipt.
+    pub(super) fn handle_key_at(
+        &mut self,
+        mut key: crossterm::event::KeyEvent,
+        observed_at: std::time::Instant,
+    ) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let route = self.route_key(&key);
+        if matches!(route, KeyRoute::PopupNav | KeyRoute::PopupEmpty)
+            && self.popup.active.is_agents_panel()
+        {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n')) {
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    self.reset_quit_counter();
+                    self.handle_composer_key(key);
+                    return;
+                }
+                key.code = KeyCode::Enter;
+            }
+            if matches!(key.code, KeyCode::Enter | KeyCode::Tab)
+                && (self
+                    .agents_visible_at
+                    .is_none_or(|painted| observed_at <= painted)
+                    || (matches!(route, KeyRoute::PopupEmpty)
+                        && (key.code == KeyCode::Tab || self.popup.cache.agents.is_empty())))
+            {
+                self.reset_quit_counter();
+                return;
+            }
+        }
+        match route {
             // Modal owners keep the Ctrl+C counter untouched: the gesture only
             // counts while the app itself is receiving keys.
             KeyRoute::Quit => self.handle_quit_key(key),
@@ -691,15 +728,21 @@ impl App {
     fn handle_composer_key(&mut self, key: crossterm::event::KeyEvent) {
         use crossterm::event::{KeyCode, KeyModifiers};
 
-        if self.pending_session_snapshot.is_some()
-            && matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
             && !key
                 .modifiers
                 .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
-            && frontend_command(self.input.expand_and_get_text().trim()).is_none()
         {
-            self.show_snapshot_wait();
-            return;
+            if self.has_agents_input() {
+                self.update_popup_from_input();
+                return;
+            }
+            if self.pending_session_snapshot.is_some()
+                && frontend_command(self.input.expand_and_get_text().trim()).is_none()
+            {
+                self.show_snapshot_wait();
+                return;
+            }
         }
         // The *rendered* chrome, not the terminal width: the draft wraps at the
         // columns the card really has (the float and any squeeze included).

@@ -4,6 +4,7 @@ pub mod command;
 pub mod selection;
 
 use crate::shared::session_tree::Subs;
+use command::AgentDirectoryState;
 use command::CandidateCache;
 use command::PopupAction;
 use command::SessionQuery;
@@ -70,6 +71,10 @@ fn select_exact_match(rows: &[SelectionRow], args: &str, state: &mut SelectionSt
     if let Some(idx) = rows.iter().position(|r| r.name.eq_ignore_ascii_case(args)) {
         state.select(idx);
     }
+}
+
+fn agent_retry_status(reason: &str) -> LevelHeader {
+    LevelHeader::status(format!("{reason} · Esc → Enter"))
 }
 
 impl ActivePopup {
@@ -167,6 +172,10 @@ impl ActivePopup {
             return None;
         }
 
+        if cmd == "/agents" {
+            return self.update_agents(args, cache);
+        }
+
         // Check if we're in sub-command mode for HTTP-fetched candidates.
         if let Some(action) = candidate_request_for(cmd) {
             // Check if candidates are cached.
@@ -230,6 +239,46 @@ impl ActivePopup {
             state: SelectionState::new(count),
         };
         None
+    }
+
+    fn update_agents(&mut self, args: &str, cache: &CandidateCache) -> Option<PopupAction> {
+        let fetch = !self.is_agents_panel()
+            && cache.agents.is_empty()
+            && !matches!(
+                cache.agent_directory,
+                AgentDirectoryState::Loading | AgentDirectoryState::Offline
+            );
+        let rows = filter_candidates(&cache.agents, args);
+        let header = if cache.agents.is_empty() {
+            match cache.agent_directory {
+                _ if fetch => LevelHeader::status("Loading agent templates…"),
+                AgentDirectoryState::Loading => LevelHeader::status("Loading agent templates…"),
+                AgentDirectoryState::Offline => {
+                    LevelHeader::status("Agent templates unavailable offline")
+                }
+                AgentDirectoryState::Idle => agent_retry_status("Templates not loaded"),
+                AgentDirectoryState::Empty => agent_retry_status("No agent templates"),
+                AgentDirectoryState::Failed(reason) => agent_retry_status(reason),
+            }
+        } else if rows.is_empty() {
+            LevelHeader::status("No matching agent templates")
+        } else {
+            LevelHeader::default()
+        };
+        let mut state = SelectionState::new(rows.len());
+        select_exact_match(&rows, args, &mut state);
+        *self = Self::SubCommand {
+            command: "/agents".into(),
+            filter: args.into(),
+            rows,
+            state,
+            header,
+        };
+        fetch.then_some(PopupAction::FetchAgents)
+    }
+
+    pub fn is_agents_panel(&self) -> bool {
+        matches!(self, Self::SubCommand { command, .. } if command == "/agents")
     }
 
     /// Get the popup height (0 if no popup).
@@ -435,7 +484,7 @@ impl ActivePopup {
     /// Access the popup for rendering.
     ///
     /// 第四个元素是层标题行：`None` = 非候选面板（命令列表 / 没有面板）；子命令面板一律
-    /// `Some`，其中**非层视图的**（`/fork` / `/agents` / `/copy`）是空标题（高度 0）。
+    /// `Some`。普通候选行使用空标题，等待或失败的状态面板占一行。
     pub fn render_data(
         &self,
     ) -> Option<(&[SelectionRow], &SelectionState, &str, Option<&LevelHeader>)> {

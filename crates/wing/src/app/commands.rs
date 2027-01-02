@@ -513,6 +513,11 @@ impl App {
         for image in submission.images {
             self.input.insert_image(image);
         }
+        if self.popup.active.is_agents_panel() {
+            self.popup.close_active();
+            self.agents_visible_at = None;
+            self.input_dirty = true;
+        }
     }
 
     /// Route `text` through the command table.
@@ -528,12 +533,95 @@ impl App {
 
     /// Update popup state based on current input text.
     ///
-    /// Skips requests while the agent is streaming to avoid interference.
-    /// HTTP calls are idempotent — no dedup needed.
-    ///
     /// 响应路径（fetch 结果、快照）走这里：只原地换行，不产生新请求。
     pub(super) fn update_popup(&mut self) {
-        self.update_popup_inner(false);
+        // Only input opens the template panel. Its own receipts refresh active rows.
+        if !self.has_agents_input() {
+            self.update_popup_inner(false);
+        }
+    }
+
+    pub(super) fn has_agents_input(&self) -> bool {
+        parse_slash_input(&self.input.text()).is_some_and(|(cmd, _)| cmd == "/agents")
+    }
+
+    pub(super) fn begin_agent_directory_fetch(&mut self) -> bool {
+        use crate::ui::popup::command::AgentDirectoryState;
+
+        let cache = &mut self.popup.cache;
+        if !self.connected
+            || !cache.agents.is_empty()
+            || cache.agent_directory == AgentDirectoryState::Loading
+        {
+            return false;
+        }
+        cache.agent_directory = AgentDirectoryState::Loading;
+        self.refresh_agent_popup();
+        true
+    }
+
+    pub(super) fn agent_directory_connection_changed(&mut self, connected: bool) {
+        use crate::ui::popup::command::AgentDirectoryState;
+
+        let cache = &mut self.popup.cache;
+        cache.agents.clear();
+        cache.agent_directory = if connected {
+            AgentDirectoryState::Idle
+        } else {
+            AgentDirectoryState::Offline
+        };
+        self.refresh_agent_popup();
+    }
+
+    fn refresh_agent_popup(&mut self) {
+        if self.popup.active.is_agents_panel() {
+            self.agents_visible_at = None;
+            self.popup.update_from_input(
+                &self.input.text(),
+                self.view.session_id().unwrap_or_default(),
+            );
+            self.input_dirty = true;
+        }
+    }
+
+    fn finish_agent_directory_fetch(
+        &mut self,
+        result: Result<wing_api_client::models::AgentsResponse, wing_api_client::ApiClientError>,
+    ) {
+        use crate::ui::popup::command::AgentDirectoryState;
+        use wing_api_client::ApiClientError;
+
+        let cache = &mut self.popup.cache;
+        if cache.agent_directory != AgentDirectoryState::Loading {
+            return;
+        }
+        cache.agent_directory = match result {
+            Ok(response) if response.agents.is_empty() => AgentDirectoryState::Empty,
+            Ok(response) => {
+                cache.agents = response
+                    .agents
+                    .into_iter()
+                    .map(|agent| (agent, String::new()))
+                    .collect();
+                AgentDirectoryState::Idle
+            }
+            Err(error) => {
+                let reason = match error {
+                    ref error
+                        if error.is_gateway_timeout()
+                            || matches!(error, ApiClientError::Transport(transport) if transport.is_timeout()) =>
+                    {
+                        "Template request timed out"
+                    }
+                    ApiClientError::Transport(ref transport) if transport.is_decode() => {
+                        "Invalid template response"
+                    }
+                    _ => "Template load failed",
+                };
+                AgentDirectoryState::Failed(reason)
+            }
+        };
+        self.refresh_agent_popup();
     }
 
     /// 输入路径的 popup 更新（按键 / 粘贴改变了 draft）：额外承担
@@ -545,6 +633,9 @@ impl App {
     /// 时沿用既有守卫，不发请求。
     pub(super) fn update_popup_from_input(&mut self) {
         self.update_popup_inner(true);
+        if self.popup.active.is_agents_panel() {
+            self.agents_visible_at = None;
+        }
     }
 
     fn update_popup_inner(&mut self, from_input: bool) {
@@ -838,16 +929,9 @@ impl App {
                 self.update_popup();
             }
             FetchPayload::Directory {
-                directory: GatewayDirectory::Agents(resp),
+                directory: GatewayDirectory::Agents(result),
                 ..
-            } => {
-                self.popup.cache.agents = resp
-                    .agents
-                    .into_iter()
-                    .map(|a| (a, String::new()))
-                    .collect();
-                self.update_popup();
-            }
+            } => self.finish_agent_directory_fetch(result),
             FetchPayload::ContextInfo(text) => {
                 self.chat.push(ChatCell::SystemMessage(text));
             }
