@@ -58,11 +58,10 @@ pub struct StdioRenderer {
     ///
     /// `done` 据此决定补不补帧（见 [`StdioRenderer::handle_done`]）。
     terminal_rendered: bool,
-    /// 本轮最近一条后端 `Error` 事件原文（随轮边界与轮末清空）。
-    ///
-    /// `error` 不是轮末信号，但后端异常收口时**真实原因只在它里面**——补帧时把
-    /// 它带进 `errors`，否则消费方只知道「这一轮没有结果」。
+    /// Most recent nonempty backend error in the current turn.
     last_error: Option<String>,
+    /// `done` uses the generic diagnostic if the latest error event was empty.
+    last_error_was_empty: bool,
     /// `--include-partial-messages`：是否输出 `stream_event` 增量帧。
     /// **假 = 零行为变化**（delta 不产帧，快照帧 id 仍是既有形状）。
     include_partial_messages: bool,
@@ -198,6 +197,7 @@ impl StdioRenderer {
             tool_phase_aborted: false,
             terminal_rendered: false,
             last_error: None,
+            last_error_was_empty: false,
             include_partial_messages,
             stream: StreamState::new(),
         }
@@ -249,6 +249,7 @@ impl StdioRenderer {
     fn reset_terminal_ledger(&mut self) {
         self.terminal_rendered = false;
         self.last_error = None;
+        self.last_error_was_empty = false;
     }
 
     /// Handle an event.
@@ -266,10 +267,12 @@ impl StdioRenderer {
             self.begin_turn();
             return false;
         }
-        // `error` 不是轮末信号（同轮的终态帧 / 轮末 `done` 才是），但它带着
-        // 本轮真实的失败原因——记下来，供 `handle_done` 补帧时带出。
+        // Error events provide backend context for a later synthesized result.
         if let WingEvent::Error { message, .. } = event {
-            self.last_error = Some(message.clone());
+            self.last_error_was_empty = message.is_empty();
+            if !self.last_error_was_empty {
+                self.last_error = Some(message.clone());
+            }
         }
         // 轮末信号：后端异常收口时本轮可能一个终态帧都没有（见 `handle_done`）。
         if matches!(event, WingEvent::Done { .. }) {
@@ -691,6 +694,35 @@ impl StdioRenderer {
         self.emit_ndjson(&msg);
     }
 
+    /// The one-shot driver calls this after an acknowledged send when the event stream ends
+    /// before it has received a terminal event.
+    pub(super) fn handle_disconnect(&mut self, reason: Option<&str>) {
+        let mut diagnostic = "Gateway event stream closed before the turn result".to_string();
+        if let Some(reason) = reason {
+            diagnostic.push_str(": ");
+            diagnostic.push_str(reason);
+        }
+        diagnostic.push_str(". The remote execution result is unknown.");
+
+        let mut errors = vec![diagnostic];
+        if let Some(error) = self.last_error.take() {
+            errors.push(error);
+        }
+        self.finish_failed_turn(&errors, None);
+    }
+
+    fn finish_failed_turn(&mut self, errors: &[String], session_id: Option<String>) {
+        let stream_close = self.stream.close_message(None, None);
+        self.emit_stream_events(stream_close);
+
+        if matches!(self.format, OutputFormat::Text) {
+            eprintln!("Error: {}", error_line_text(None, errors));
+        } else {
+            self.emit_synthesized_error(errors, None, session_id);
+        }
+        self.exit_code = std::process::ExitCode::FAILURE;
+    }
+
     // ============================================================
     // done — 后端轮末信号
     // ============================================================
@@ -722,23 +754,12 @@ impl StdioRenderer {
         if self.terminal_rendered {
             return false;
         }
-        let errors = vec![
-            self.last_error
-                .clone()
-                .filter(|message| !message.is_empty())
-                .unwrap_or_else(|| NO_TERMINAL_FRAME.to_string()),
-        ];
-        // 错误轮可能落在流式中途（快照帧永远不来）：终态帧之前先收口，消费方
-        // 不得拿到悬空的 `message_start`。
-        let stream_close = self.stream.close_message(None, None);
-        self.emit_stream_events(stream_close);
-
-        if matches!(self.format, OutputFormat::Text) {
-            eprintln!("Error: {}", error_line_text(None, &errors));
-        } else {
-            self.emit_synthesized_error(&errors, None, meta.session_id.clone());
-        }
-        self.exit_code = std::process::ExitCode::FAILURE;
+        let error = self
+            .last_error
+            .take()
+            .filter(|_| !self.last_error_was_empty)
+            .unwrap_or_else(|| NO_TERMINAL_FRAME.to_string());
+        self.finish_failed_turn(&[error], meta.session_id.clone());
         true
     }
 }
@@ -1371,6 +1392,54 @@ mod tests {
         assert_eq!(renderer.exit_code(), std::process::ExitCode::FAILURE);
     }
 
+    #[test]
+    fn disconnect_reports_an_unknown_result_even_without_a_close_reason_or_backend_error() {
+        let (mut renderer, buf) = setup(OutputFormat::Json);
+        assert!(!renderer.handle_event(&backend_error("previous turn")));
+        assert!(!renderer.handle_event(&turn_started()));
+        renderer.handle_disconnect(None);
+
+        let result: serde_json::Value = serde_json::from_str(&buf.text()).unwrap();
+        assert_eq!(result["type"], "result");
+        assert_eq!(result["session_id"], "sess-1");
+        assert_eq!(
+            result["errors"],
+            json!([
+                "Gateway event stream closed before the turn result. The remote execution result is unknown."
+            ])
+        );
+        assert_eq!(renderer.exit_code(), std::process::ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn disconnect_keeps_the_latest_nonempty_backend_error() {
+        let (mut renderer, buf) = setup(OutputFormat::Json);
+        assert!(!renderer.handle_event(&backend_error("first")));
+        assert!(!renderer.handle_event(&backend_error("latest")));
+        assert!(!renderer.handle_event(&backend_error("")));
+        renderer.handle_disconnect(Some("test close reason"));
+
+        let result: serde_json::Value = serde_json::from_str(&buf.text()).unwrap();
+        assert_eq!(
+            result["errors"],
+            json!([
+                "Gateway event stream closed before the turn result: test close reason. The remote execution result is unknown.",
+                "latest"
+            ])
+        );
+    }
+
+    #[test]
+    fn done_keeps_its_fallback_when_the_latest_backend_error_is_empty() {
+        let (mut renderer, buf) = setup(OutputFormat::Json);
+        assert!(!renderer.handle_event(&backend_error("earlier error")));
+        assert!(!renderer.handle_event(&backend_error("")));
+        assert!(renderer.handle_event(&done()));
+
+        let result: serde_json::Value = serde_json::from_str(&buf.text()).unwrap();
+        assert_eq!(result["errors"], json!([NO_TERMINAL_FRAME]));
+    }
+
     // ---- 流式帧（`--include-partial-messages`） ----
 
     fn text_delta(content: &str) -> WingEvent {
@@ -1427,6 +1496,33 @@ mod tests {
             .iter()
             .map(|f| f["event"]["type"].as_str().unwrap_or("?").to_string())
             .collect()
+    }
+
+    #[test]
+    fn disconnect_closes_a_message_with_an_already_closed_tool_block() {
+        let (mut renderer, buf) = setup_streaming();
+        assert!(!renderer.handle_event(&tool_call_delta("call-1", "test", "{}", true)));
+        renderer.handle_disconnect(None);
+
+        assert_eq!(
+            stream_event_types(&buf),
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        let out = output_frames(&buf);
+        assert_eq!(out.len(), 7);
+        assert_eq!(
+            out[4]["event"]["delta"]["stop_reason"],
+            serde_json::Value::Null
+        );
+        assert_eq!(out[6]["type"], "result");
+        assert_eq!(out[6]["subtype"], "error_during_execution");
     }
 
     /// 门控：不开 flag 时三路 delta 一个字节都不产（改造前的行为）。
