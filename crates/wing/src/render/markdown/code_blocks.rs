@@ -224,45 +224,37 @@ fn render_code_block(state: &CodeBlockState, env: &CodeBlockRenderEnv<'_>) -> Ve
             // One old/new highlighter pair for this file: a hunk can sit
             // inside a construct that only exists in one revision, and
             // context lines belong to both (so they advance both).
-            let mut highlighters = Some({
-                DiffHighlighters::for_file(
-                    block.path.as_deref().unwrap_or_default(),
-                    None,
-                    env.theme.syntax,
-                )
-            });
+            let mut highlighters = DiffHighlighters::for_file(
+                block.path.as_deref().unwrap_or_default(),
+                None,
+                env.theme.syntax,
+            );
 
-            // Emit diff lines.
-            for src_line in &block.lines {
+            for &row in &block.lines {
                 let mut line = build_prefix(env);
-                let row = split_diff_row(src_line);
-
-                // Hunk header keeps its own (uncolored, unfit for tint) look.
-                if row.marker == Some('@') {
-                    line.push_segment(SegmentKind::Border, border_style, "│ ");
-                    line.push_segment(SegmentKind::CodeBlock, env.theme.diff_hunk, row.content);
-                    lines.push(line);
-                    continue;
-                }
-
-                let (tint, marker_style) = match row.side {
-                    Some(DiffSide::Insert) => (env.theme.diff_add_bg, env.theme.diff_add),
-                    Some(DiffSide::Delete) => (env.theme.diff_del_bg, env.theme.diff_del),
-                    _ => (Style::default(), env.theme.code_block),
+                let (side, content) = match row {
+                    DiffRow::Hunk(header) => {
+                        line.push_segment(SegmentKind::Border, border_style, "│ ");
+                        line.push_segment(SegmentKind::CodeBlock, env.theme.diff_hunk, header);
+                        lines.push(line);
+                        continue;
+                    }
+                    DiffRow::Code(side, content) => (Some(side), content),
+                    DiffRow::Plain(content) => (None, content),
                 };
-                let tinted = matches!(row.side, Some(DiffSide::Insert | DiffSide::Delete));
+
+                let (tint, marker_style, marker) = match side {
+                    Some(DiffSide::Insert) => (env.theme.diff_add_bg, env.theme.diff_add, "+ "),
+                    Some(DiffSide::Delete) => (env.theme.diff_del_bg, env.theme.diff_del, "- "),
+                    Some(DiffSide::Context) => (Style::default(), env.theme.code_block, "  "),
+                    None => (Style::default(), env.theme.code_block, ""),
+                };
 
                 line.push_segment(SegmentKind::Border, border_style.patch(tint), "│ ");
-                if let Some(marker) = row.marker {
-                    line.push_segment(
-                        SegmentKind::CodeBlock,
-                        marker_style.patch(tint),
-                        &format!("{marker} "),
-                    );
+                if !marker.is_empty() {
+                    line.push_segment(SegmentKind::CodeBlock, marker_style.patch(tint), marker);
                 }
-                let styled = highlighters
-                    .as_mut()
-                    .and_then(|hl| hl.line(row.side.unwrap_or(DiffSide::Context), row.content));
+                let styled = highlighters.line(side.unwrap_or(DiffSide::Context), content);
                 match styled {
                     Some(spans) => {
                         for (style, text) in spans {
@@ -273,13 +265,15 @@ fn render_code_block(state: &CodeBlockState, env: &CodeBlockRenderEnv<'_>) -> Ve
                         line.push_segment(
                             SegmentKind::CodeBlock,
                             env.theme.code_block.patch(tint),
-                            row.content,
+                            content,
                         );
                     }
                 }
 
                 // Rows tinted as a band: pad so the background spans the block.
-                if tinted && let Some(width) = env.width {
+                if matches!(side, Some(DiffSide::Insert | DiffSide::Delete))
+                    && let Some(width) = env.width
+                {
                     pad_to_width(&mut line, width as usize, tint);
                 }
                 lines.push(line);
@@ -307,166 +301,179 @@ fn render_code_block(state: &CodeBlockState, env: &CodeBlockRenderEnv<'_>) -> Ve
     lines
 }
 
-/// Group diff lines by file, counting additions/deletions per file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffRow<'a> {
+    Hunk(&'a str),
+    Code(DiffSide, &'a str),
+    Plain(&'a str),
+}
+
+#[derive(Default)]
 struct DiffFileBlock<'a> {
     path: Option<String>,
-    lines: Vec<&'a str>,
+    lines: Vec<DiffRow<'a>>,
     additions: usize,
     deletions: usize,
 }
 
+impl<'a> DiffFileBlock<'a> {
+    fn push(&mut self, row: DiffRow<'a>) {
+        match row {
+            DiffRow::Code(DiffSide::Insert, _) => self.additions += 1,
+            DiffRow::Code(DiffSide::Delete, _) => self.deletions += 1,
+            _ => {}
+        }
+        self.lines.push(row);
+    }
+}
+
+struct DiffHunk<'a> {
+    indent: &'a str,
+    // Missing counts keep the marker column usable after a malformed range or overrun.
+    remaining: Option<(usize, usize)>,
+}
+
+impl<'a> DiffHunk<'a> {
+    fn from_header(line: &'a str, header: &str) -> Option<Self> {
+        let mut fields = header.split_ascii_whitespace();
+        if fields.next()? != "@@" {
+            return None;
+        }
+        let old_range = fields.next()?.strip_prefix('-')?;
+        if !old_range.starts_with(|ch: char| ch.is_ascii_digit()) {
+            return None;
+        }
+        let new_range = fields.next().and_then(|range| range.strip_prefix('+'));
+        let remaining = if fields.next() == Some("@@") {
+            range_count(old_range).zip(new_range.and_then(range_count))
+        } else {
+            None
+        };
+        Some(Self {
+            indent: line.strip_suffix(header)?,
+            remaining,
+        })
+    }
+
+    fn consume(&mut self, side: DiffSide) -> bool {
+        self.remaining = self.remaining.and_then(|(old, new)| {
+            let old = old.checked_sub(usize::from(side != DiffSide::Insert))?;
+            let new = new.checked_sub(usize::from(side != DiffSide::Delete))?;
+            Some((old, new))
+        });
+        self.remaining == Some((0, 0))
+    }
+}
+
+fn range_count(range: &str) -> Option<usize> {
+    let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+    if start.is_empty()
+        || ![start, count]
+            .iter()
+            .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    count.parse().ok()
+}
+
 fn group_diff_by_file<'a>(source_lines: &[&'a str]) -> Vec<DiffFileBlock<'a>> {
-    let mut blocks: Vec<DiffFileBlock<'a>> = Vec::new();
+    let mut blocks = Vec::new();
     let mut current: Option<DiffFileBlock<'a>> = None;
+    let mut hunk: Option<DiffHunk<'a>> = None;
 
     for &src_line in source_lines {
         let trimmed = src_line.trim_start();
+        let hunk_line = hunk
+            .as_ref()
+            .and_then(|hunk| src_line.strip_prefix(hunk.indent));
 
-        // Detect `diff --git a/path b/path`
-        if let Some(path) = trimmed.strip_prefix("diff --git ") {
-            // Flush previous block.
-            if let Some(block) = current.take() {
-                blocks.push(block);
+        // A body marker wins over metadata-like text at any later column.
+        let row = if let Some((side, content)) = hunk_line.and_then(split_marker) {
+            if let Some(active) = hunk.as_mut()
+                && active.consume(side)
+            {
+                hunk = None;
             }
-            // Extract the b/ path (second half after space).
-            let file_path = path
-                .rsplit_once(' ')
-                .map(|(_, b)| b.strip_prefix("b/").unwrap_or(b).to_string())
-                .unwrap_or_else(|| path.to_string());
-            current = Some(DiffFileBlock {
-                path: Some(file_path),
-                lines: Vec::new(),
-                additions: 0,
-                deletions: 0,
-            });
-            continue;
-        }
-
-        // Skip metadata lines (index, ---, +++, new file mode, etc.)
-        if trimmed.starts_with('\\')
-            || trimmed.starts_with("index ")
-            || trimmed.starts_with("---")
-            || trimmed.starts_with("+++")
-            || trimmed.starts_with("new file")
-            || trimmed.starts_with("deleted file")
-            || trimmed.starts_with("rename ")
-            || trimmed.starts_with("similarity ")
-            || trimmed.starts_with("Binary files")
+            DiffRow::Code(side, content)
+        } else if hunk.is_some()
+            && trimmed
+                .strip_prefix('\\')
+                .is_some_and(|note| note.trim_start() == "No newline at end of file")
         {
             continue;
-        }
-
-        let block = current.get_or_insert(DiffFileBlock {
-            path: None,
-            lines: Vec::new(),
-            additions: 0,
-            deletions: 0,
-        });
-
-        block.lines.push(src_line);
-        if trimmed.starts_with('+') {
-            block.additions += 1;
-        } else if trimmed.starts_with('-') {
-            block.deletions += 1;
-        }
-    }
-
-    if let Some(block) = current {
-        blocks.push(block);
-    }
-
-    // If no file boundaries detected, return everything as one block.
-    if blocks.is_empty() && !source_lines.is_empty() {
-        let mut block = DiffFileBlock {
-            path: None,
-            lines: Vec::new(),
-            additions: 0,
-            deletions: 0,
+        } else if let Some(path) = trimmed.strip_prefix("diff --git ") {
+            blocks.extend(current.take());
+            let file_path = path
+                .rsplit_once(' ')
+                .map_or(path, |(_, b)| b.strip_prefix("b/").unwrap_or(b));
+            current = Some(DiffFileBlock {
+                path: Some(file_path.to_owned()),
+                ..DiffFileBlock::default()
+            });
+            hunk = None;
+            continue;
+        } else if trimmed.starts_with("@@") {
+            hunk = DiffHunk::from_header(src_line, trimmed)
+                .filter(|next| next.remaining != Some((0, 0)));
+            DiffRow::Hunk(trimmed)
+        } else if hunk.is_some() {
+            DiffRow::Plain(src_line)
+        } else if is_diff_metadata(trimmed) {
+            continue;
+        } else {
+            loose_diff_row(src_line)
         };
+        current.get_or_insert_with(DiffFileBlock::default).push(row);
+    }
+
+    blocks.extend(current);
+    if blocks.is_empty() && !source_lines.is_empty() {
+        let mut block = DiffFileBlock::default();
         for &src_line in source_lines {
-            let trimmed = src_line.trim_start();
-            block.lines.push(src_line);
-            if trimmed.starts_with('+') {
-                block.additions += 1;
-            } else if trimmed.starts_with('-') {
-                block.deletions += 1;
-            }
+            block.push(loose_diff_row(src_line));
         }
         blocks.push(block);
     }
-
     blocks
 }
 
-/// One unified-diff line, split into its gutter marker and the code it
-/// carries.
-struct DiffRow<'a> {
-    /// Leading marker as written (`+`, `-`, ` `); `@` for a hunk header.
-    marker: Option<char>,
-    /// Revision(s) the line belongs to — `None` when the line is not code
-    /// (hunk header, unrecognized line).
-    side: Option<DiffSide>,
-    /// Code without the marker, or the whole line for hunk headers.
-    content: &'a str,
+fn is_diff_metadata(line: &str) -> bool {
+    line.starts_with('\\')
+        || [
+            "index ",
+            "---",
+            "+++",
+            "new file",
+            "deleted file",
+            "rename ",
+            "similarity ",
+            "Binary files",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
 }
 
-/// Split a unified-diff line into marker, revision, and content.
-///
-/// `@@ …` opens a hunk header (indented fences included) — but only when
-/// doubled: a context line can start with a single `@` (decorators,
-/// annotations), and that is ordinary code.
-///
-/// `git diff` puts the marker in column 0, and a leading **space is the
-/// context marker**, so it wins over the indented-marker fallback. That
-/// fallback exists for LLM-written fences that indent the whole block: there
-/// a `+`/`-` follows the indentation. Anything else is rendered as-is.
-fn split_diff_row(line: &str) -> DiffRow<'_> {
+fn split_marker(line: &str) -> Option<(DiffSide, &str)> {
+    let side = match line.as_bytes().first()? {
+        b'+' => DiffSide::Insert,
+        b'-' => DiffSide::Delete,
+        b' ' => DiffSide::Context,
+        _ => return None,
+    };
+    Some((side, &line[1..]))
+}
+
+fn loose_diff_row(line: &str) -> DiffRow<'_> {
     let trimmed = line.trim_start();
-    let indent = line.len() - trimmed.len();
-    let marker_at = |at: usize| match line.as_bytes().get(at) {
-        Some(&b'+') => Some('+'),
-        Some(&b'-') => Some('-'),
-        Some(&b' ') => Some(' '),
-        _ => None,
-    };
-
-    if trimmed.starts_with("@@") {
-        return DiffRow {
-            marker: Some('@'),
-            side: None,
-            content: trimmed,
-        };
-    }
-
-    let at = if marker_at(0).is_some_and(|marker| marker != ' ') {
-        0
-    } else if indent > 0 && matches!(trimmed.as_bytes().first(), Some(b'+' | b'-')) {
-        indent
-    } else if line.starts_with(' ') {
-        0
+    let marker_line = if trimmed.starts_with(['+', '-']) {
+        trimmed
     } else {
-        return DiffRow {
-            marker: None,
-            side: None,
-            content: line,
-        };
+        line
     };
-
-    let marker = line.as_bytes()[at] as char;
-    DiffRow {
-        marker: Some(marker),
-        side: side_of(marker),
-        content: &line[at + 1..],
-    }
-}
-
-fn side_of(marker: char) -> Option<DiffSide> {
-    match marker {
-        '+' => Some(DiffSide::Insert),
-        '-' => Some(DiffSide::Delete),
-        ' ' => Some(DiffSide::Context),
-        _ => None,
-    }
+    split_marker(marker_line).map_or(DiffRow::Plain(line), |(side, content)| {
+        DiffRow::Code(side, content)
+    })
 }
 
 /// Pad a diff row with background-tinted spaces so the band spans the block.
@@ -563,61 +570,214 @@ mod tests {
         assert_eq!(blocks[0].lines.len(), 3);
     }
 
-    fn classify(line: &str) -> (Option<char>, Option<DiffSide>, &str) {
-        let row = split_diff_row(line);
-        (row.marker, row.side, row.content)
+    #[test]
+    fn loose_diff_row_markers() {
+        use DiffRow::{Code, Plain};
+        use DiffSide::{Context, Delete, Insert};
+
+        for (source, expected) in [
+            ("+added", Code(Insert, "added")),
+            ("-gone", Code(Delete, "gone")),
+            (" ctx", Code(Context, "ctx")),
+            (" @pytest.fixture", Code(Context, "@pytest.fixture")),
+            ("@pytest.fixture", Plain("@pytest.fixture")),
+            ("    +  added", Code(Insert, "  added")),
+            ("    -gone", Code(Delete, "gone")),
+            ("     let x = 1;", Code(Context, "    let x = 1;")),
+            (
+                "\\ No newline at end of file",
+                Plain("\\ No newline at end of file"),
+            ),
+        ] {
+            assert_eq!(loose_diff_row(source), expected, "{source:?}");
+        }
     }
 
     #[test]
-    fn split_diff_row_markers() {
-        // git layout: the marker sits in column 0.
+    fn hand_written_hunk_labels_keep_loose_diff_markers() {
+        use DiffRow::{Code, Hunk};
+        use DiffSide::{Delete, Insert};
+
+        for label in ["@@ updates @@", "@@ --- updates --- @@", "@@ - updates @@"] {
+            let blocks = group_diff_by_file(&[label, "    -old", "    +new"]);
+            assert_eq!(
+                blocks[0].lines,
+                [Hunk(label), Code(Delete, "old"), Code(Insert, "new"),]
+            );
+            assert_eq!((blocks[0].additions, blocks[0].deletions), (1, 1));
+        }
+    }
+
+    #[test]
+    fn hand_written_hunk_labels_end_the_previous_hunk() {
+        use DiffRow::{Code, Hunk};
+        use DiffSide::{Delete, Insert};
+
+        for header in ["@@ -1,5 +1,5 @@", "@@ -1,no +1 @@"] {
+            let blocks = group_diff_by_file(&[
+                header,
+                "-one",
+                "+two",
+                "@@ updates @@",
+                "    -old",
+                "    +new",
+            ]);
+            assert_eq!(
+                blocks[0].lines,
+                [
+                    Hunk(header),
+                    Code(Delete, "one"),
+                    Code(Insert, "two"),
+                    Hunk("@@ updates @@"),
+                    Code(Delete, "old"),
+                    Code(Insert, "new"),
+                ]
+            );
+            assert_eq!((blocks[0].additions, blocks[0].deletions), (2, 2));
+        }
+    }
+
+    #[test]
+    fn markers_use_the_hunk_indent_and_preserve_content() {
+        use DiffRow::{Code, Hunk};
+        use DiffSide::{Context, Delete, Insert};
+
+        let blocks = group_diff_by_file(&[
+            "  --- a/example",
+            "  +++ b/example",
+            "  @@ -4,4 +4,4 @@ section",
+            "   @@ -1 +1 @@",
+            "   \\ No newline at end of file",
+            "   - keep  ",
+            "  --- a/deleted",
+            "  \\ No newline at end of file",
+            "  +++ b/added",
+            "  \\ No newline at end of file",
+        ]);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].path, None);
+        assert_eq!((blocks[0].additions, blocks[0].deletions), (1, 1));
         assert_eq!(
-            classify("+added"),
-            (Some('+'), Some(DiffSide::Insert), "added")
+            blocks[0].lines,
+            [
+                Hunk("@@ -4,4 +4,4 @@ section"),
+                Code(Context, "@@ -1 +1 @@"),
+                Code(Context, "\\ No newline at end of file"),
+                Code(Context, "- keep  "),
+                Code(Delete, "-- a/deleted"),
+                Code(Insert, "++ b/added"),
+            ]
         );
+    }
+
+    #[test]
+    fn no_newline_notes_allow_misaligned_indentation() {
+        use DiffRow::{Code, Hunk, Plain};
+        use DiffSide::{Context, Delete, Insert};
+
+        let blocks = group_diff_by_file(&[
+            "  @@ -1,3 +1,3 @@",
+            "  -old",
+            "\\ No newline at end of file",
+            "  +new",
+            "  \\No newline at end of file",
+            "   - keep",
+            "  \\ actual unmarked text",
+            "   end",
+            "  --- a/next",
+            "  +++ b/next",
+        ]);
         assert_eq!(
-            classify("-gone"),
-            (Some('-'), Some(DiffSide::Delete), "gone")
+            blocks[0].lines,
+            [
+                Hunk("@@ -1,3 +1,3 @@"),
+                Code(Delete, "old"),
+                Code(Insert, "new"),
+                Code(Context, "- keep"),
+                Plain("  \\ actual unmarked text"),
+                Code(Context, "end"),
+            ]
         );
+        assert_eq!((blocks[0].additions, blocks[0].deletions), (1, 1));
+    }
+
+    #[test]
+    fn zero_and_implicit_counts_allow_following_hunks_and_file_headers() {
+        use DiffRow::{Code, Hunk};
+        use DiffSide::{Delete, Insert};
+
+        let blocks = group_diff_by_file(&[
+            "diff --git a/a b/a",
+            "@@ -0,0 +1 @@",
+            "+++ added",
+            "\\ No newline at end of file",
+            "@@ -99999999999999999999999999999 +3,0 @@",
+            "--- removed",
+            "--- a/next",
+            "+++ b/next",
+            "diff --git a/b b/b",
+            "@@ -1 +1 @@",
+            "-before",
+            "+after",
+        ]);
+        assert_eq!(blocks.len(), 2);
         assert_eq!(
-            classify(" ctx"),
-            (Some(' '), Some(DiffSide::Context), "ctx")
+            blocks[0].lines,
+            [
+                Hunk("@@ -0,0 +1 @@"),
+                Code(Insert, "++ added"),
+                Hunk("@@ -99999999999999999999999999999 +3,0 @@"),
+                Code(Delete, "-- removed"),
+            ]
         );
-        // A hunk header needs `@@`; hunk headers are not code rows.
-        assert_eq!(
-            classify("@@ -1,3 +1,3 @@"),
-            (Some('@'), None, "@@ -1,3 +1,3 @@")
-        );
-        // Decorators / annotations are ordinary context lines.
-        assert_eq!(
-            classify(" @pytest.fixture"),
-            (Some(' '), Some(DiffSide::Context), "@pytest.fixture")
-        );
-        assert_eq!(classify("@pytest.fixture"), (None, None, "@pytest.fixture"));
-        // Indented fence: the marker sits after the indentation.
-        assert_eq!(
-            classify("    +  added"),
-            (Some('+'), Some(DiffSide::Insert), "  added")
-        );
-        assert_eq!(
-            classify("    -gone"),
-            (Some('-'), Some(DiffSide::Delete), "gone")
-        );
-        assert_eq!(
-            classify("    @@ -1 +1 @@"),
-            (Some('@'), None, "@@ -1 +1 @@")
-        );
-        // …while a leading space stays the context marker of git's layout,
-        // keeping the code's own indentation.
-        assert_eq!(
-            classify("     let x = 1;"),
-            (Some(' '), Some(DiffSide::Context), "    let x = 1;")
-        );
-        // Unmarked line — kept verbatim (rendered as code without a marker).
-        assert_eq!(
-            classify("\\ No newline at end of file"),
-            (None, None, "\\ No newline at end of file")
-        );
+        assert_eq!(blocks[1].path.as_deref(), Some("b"));
+        assert_eq!((blocks[1].additions, blocks[1].deletions), (1, 1));
+    }
+
+    #[test]
+    fn invalid_counts_keep_rows_visible_and_resynchronize() {
+        use DiffRow::{Code, Hunk, Plain};
+        use DiffSide::{Delete, Insert};
+
+        for header in [
+            "@@ -1,no +1 @@",
+            "@@ -1 +1",
+            "@@ -1,99999999999999999999999999 +1 @@",
+            "@@ -1,100 +1,100 @@",
+            "@@ -1,0 +1,1 @@",
+        ] {
+            let blocks = group_diff_by_file(&[
+                "diff --git a/a b/a",
+                header,
+                "--- lost",
+                "stray text",
+                "+++ gained",
+                "@@ -4 +4 @@",
+                "--- later",
+                "+++ newer",
+                "diff --git a/b b/b",
+                "@@ -1,9 +1,9 @@",
+                "diff --git a/c b/c",
+                "@@ -1 +1 @@",
+                "-last",
+            ]);
+            assert_eq!(blocks.len(), 3, "{header}");
+            assert_eq!(
+                blocks[0].lines,
+                [
+                    Hunk(header),
+                    Code(Delete, "-- lost"),
+                    Plain("stray text"),
+                    Code(Insert, "++ gained"),
+                    Hunk("@@ -4 +4 @@"),
+                    Code(Delete, "-- later"),
+                    Code(Insert, "++ newer"),
+                ]
+            );
+            assert_eq!((blocks[0].additions, blocks[0].deletions), (2, 2));
+            assert_eq!(blocks[2].path.as_deref(), Some("c"));
+            assert_eq!(blocks[2].lines, [Hunk("@@ -1 +1 @@"), Code(Delete, "last")]);
+        }
     }
 
     #[test]
