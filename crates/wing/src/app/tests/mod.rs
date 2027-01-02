@@ -21,6 +21,7 @@ mod selection;
 mod send;
 mod session_sidebar;
 mod settings;
+mod slash_copy;
 mod splash_frame;
 mod support;
 mod usage;
