@@ -19,6 +19,7 @@ use crate::protocol::AsideDeltaKind;
 use crate::protocol::WingEvent;
 use crate::ui::aside_card::AsideCard;
 use crate::ui::aside_card::AsideOutcome;
+use crate::ui::aside_card::FailureKind;
 use crate::ui::aside_card::Phase;
 use wing_api_client::models::AsideResponse;
 
@@ -109,7 +110,8 @@ impl App {
         let Some(card) = self.aside.as_mut().filter(|c| c.request_id == request_id) else {
             return;
         };
-        card.fail(failure_line(message));
+        let (kind, line) = failure_line(message);
+        card.fail(kind, line);
         self.mark_dirty();
     }
 
@@ -236,7 +238,7 @@ fn outcome_of(response: &AsideResponse) -> AsideOutcome<'_> {
 /// * **被 interrupt 的原因统一说 cancelled** —— 同一次取消，事件路径拿到的是后端原文
 ///   `interrupted`，409 回执拿到的是 `aside interrupted`；不归一的话，用户看到的动词
 ///   会随"哪条先到"变。
-fn failure_line(message: &str) -> String {
+fn failure_line(message: &str) -> (FailureKind, String) {
     let mut reason = message.trim();
     let mut cancelled = false;
     loop {
@@ -259,15 +261,15 @@ fn failure_line(message: &str) -> String {
         cancelled = true;
         reason = "interrupted";
     }
-    let label = if cancelled {
-        "Aside cancelled"
+    let (kind, label) = if cancelled {
+        (FailureKind::Cancelled, "Aside cancelled")
     } else {
-        "Aside failed"
+        (FailureKind::Error, "Aside failed")
     };
     if reason.is_empty() {
-        return label.to_owned();
+        return (kind, label.to_owned());
     }
-    format!("{label}: {reason}")
+    (kind, format!("{label}: {reason}"))
 }
 
 /// 去掉一个 **ASCII** 前缀（大小写不敏感），返回其余部分。
