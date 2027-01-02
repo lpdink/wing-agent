@@ -20,6 +20,7 @@
 
 use std::ops::Range;
 
+use ratatui::buffer::CellWidth;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -44,6 +45,9 @@ use super::text::clamp_line;
 /// 值列上限：区域宽的 60%（剩下的留给值本身）。
 const VALUE_COLUMN_RATIO: usize = 6;
 
+// 两个括号、一个双宽光标和两侧各一个双宽字符。
+const EDITOR_MIN_WIDTH: usize = 8;
+
 /// 整棵树的行列表（窗口已经按 `visible_range` 选好）。
 ///
 /// `height` 是主体可用行数；编辑器带错误时少要一行给 `↳ <error>`。
@@ -59,6 +63,9 @@ pub(crate) fn tree_lines(
     }
     let rows = panel.rows();
     if rows.is_empty() {
+        if let Some(state) = panel.edit_state() {
+            return orphan_editor_lines(state, width, height, palette);
+        }
         // 空目录 / 空搜索：一行 dim 占位，而不是一片空白（那看起来像渲染失败）。
         return vec![Line::from(Span::styled(
             "(空目录)".to_string(),
@@ -104,7 +111,9 @@ pub(crate) fn tree_lines(
     if let Some(state) = edit
         && !editor_drawn
     {
-        lines.push(orphan_editor_line(state, width, palette));
+        let fallback = orphan_editor_lines(state, width, height, palette);
+        lines.truncate(height - fallback.len());
+        lines.extend(fallback);
     }
     lines.truncate(height);
     lines
@@ -234,24 +243,15 @@ fn row_line(
     let hit_style = Style::default()
         .fg(palette.accent)
         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-    spans.extend(label_spans(
-        &row.label,
-        &row.match_spans,
-        base_style,
-        hit_style,
-    ));
-    let label_end = prefix_w + label_width(row);
-
-    match editing {
-        Some(state) => {
-            pad_to(&mut spans, label_end, value_col);
-            spans.extend(editor::value_spans(state, palette));
-        }
-        None if !matches!(row.value, ValueText::None) => {
-            pad_to(&mut spans, label_end, value_col);
+    let label = label_spans(&row.label, &row.match_spans, base_style, hit_style);
+    if let Some(state) = editing {
+        spans = editor_line_spans(&spans, &label, value_col, state, width, palette);
+    } else {
+        spans.extend(label);
+        if !matches!(row.value, ValueText::None) {
+            pad_to(&mut spans, prefix_w + label_width(row), value_col);
             spans.extend(value_spans(row, hit, palette));
         }
-        None => {}
     }
     spans.extend(marker_spans(row, palette));
     clamp_line(Line::from(spans), width)
@@ -395,15 +395,78 @@ fn pad_to(spans: &mut Vec<Span<'static>>, used: usize, target: usize) {
     spans.push(Span::raw(" ".repeat(target - used)));
 }
 
-/// 编辑器行不在窗口里时的兜底行（路径当 label，后跟 `[缓冲▏]`）。
+fn editor_line_spans(
+    prefix: &[Span<'static>],
+    label: &[Span<'static>],
+    value_col: usize,
+    state: &EditState,
+    width: usize,
+    palette: &ThemePalette,
+) -> Vec<Span<'static>> {
+    let before_value = width.saturating_sub(EDITOR_MIN_WIDTH);
+    let label_budget = before_value.saturating_sub(1);
+    let label_hint = label
+        .iter()
+        .map(span_width)
+        .sum::<usize>()
+        .min(4)
+        .min(label_budget);
+    let mut remaining = label_budget - label_hint;
+    let mut spans = fit_editor_heading(prefix, &mut remaining);
+    remaining += label_hint;
+    spans.extend(fit_editor_heading(label, &mut remaining));
+    let used = label_budget - remaining;
+    let editor_col = if used == 0 {
+        0
+    } else {
+        value_col.min(before_value).max(used + 1)
+    };
+    if editor_col > used {
+        pad_to(&mut spans, used, editor_col);
+    }
+    spans.extend(editor::value_spans(state, width - editor_col, palette));
+    spans
+}
+
+fn fit_editor_heading(spans: &[Span<'_>], remaining: &mut usize) -> Vec<Span<'static>> {
+    spans
+        .iter()
+        .flat_map(|span| span.styled_graphemes(Style::default()))
+        .map_while(|grapheme| {
+            *remaining = remaining.checked_sub(usize::from(grapheme.symbol.cell_width()))?;
+            Some(Span::styled(grapheme.symbol.to_owned(), grapheme.style))
+        })
+        .collect()
+}
+
+fn orphan_editor_lines(
+    state: &EditState,
+    width: usize,
+    height: usize,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![orphan_editor_line(state, width, palette)];
+    if height > 1
+        && let Some(error) = state.error()
+    {
+        lines.push(editor::error_line(error, 0, width, palette));
+    }
+    lines
+}
+
+/// 编辑器行不在窗口里时的兜底行（路径当 label，后跟编辑器）。
 fn orphan_editor_line(state: &EditState, width: usize, palette: &ThemePalette) -> Line<'static> {
-    let mut spans = vec![
-        cursor_span(false, palette),
-        Span::styled(state.path().to_string(), Style::default().fg(palette.text)),
-        Span::raw("  "),
-    ];
-    spans.extend(editor::value_spans(state, palette));
-    clamp_line(Line::from(spans), width)
+    let prefix = vec![cursor_span(false, palette)];
+    let label = Span::styled(state.path().to_string(), Style::default().fg(palette.text));
+    let value_col = prefix.iter().map(span_width).sum::<usize>() + span_width(&label) + 2;
+    Line::from(editor_line_spans(
+        &prefix,
+        &[label],
+        value_col,
+        state,
+        width,
+        palette,
+    ))
 }
 
 #[cfg(test)]
@@ -442,6 +505,76 @@ mod tests {
             match_spans: Vec::new(),
             tpath: path.to_string(),
         }
+    }
+
+    #[test]
+    fn long_field_labels_and_fallback_paths_leave_space_for_the_editor() {
+        let key = "字段❤️路径".repeat(20);
+        let node = fx::str_field(&key);
+        let state = EditState::open(
+            Root::Gateway,
+            key.clone(),
+            ScalarKind::Str,
+            true,
+            crate::shared::panels::settings::Constraints::from_node(&node),
+            format!("{}/v1Z", "中".repeat(20)),
+        );
+        let mut row = sample_row(&key, &key, ValueText::None);
+        row.depth = 20;
+        let root = fx::root(vec![node]);
+        let catalogs = SettingsCatalogs::new(&root, None);
+        for width in [0, 1, 2, 12, 24, 200] {
+            let col = value_column(std::slice::from_ref(&row), &catalogs, width);
+            let regular = row_line(
+                &row,
+                true,
+                false,
+                &catalogs,
+                Some(&state),
+                col,
+                width,
+                &palette(),
+            );
+            let fallback = orphan_editor_line(&state, width, &palette());
+            for line in [regular, fallback] {
+                let rendered_width: usize = line
+                    .spans
+                    .iter()
+                    .map(|span| usize::from(span.content.as_ref().cell_width()))
+                    .sum();
+                assert!(rendered_width <= width, "{width}: {line:?}");
+                let cursor: Vec<_> = line
+                    .spans
+                    .iter()
+                    .filter(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+                    .collect();
+                assert_eq!(cursor.len(), usize::from(width > 0), "{width}: {line:?}");
+                if width >= 12 {
+                    let text = line.to_string();
+                    assert!(
+                        text.contains('字') && text.contains("/v1Z "),
+                        "{width}: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_fallback_keeps_the_error_visible_when_there_is_a_second_row() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let mut panel = fx::panel();
+        fx::open_editor(&mut panel, "gateway.port");
+        fx::press_with(&mut panel, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        fx::type_text(&mut panel, "abc");
+        fx::press(&mut panel, KeyCode::Enter);
+        let edit = panel.edit_state().unwrap();
+        let palette = palette();
+        let lines = orphan_editor_lines(edit, 36, 2, &palette);
+        assert!(lines[0].to_string().contains("[abc ]"));
+        assert!(lines[1].to_string().contains("↳ 需要一个整数"));
+        assert_eq!(orphan_editor_lines(edit, 36, 1, &palette), lines[..1]);
     }
 
     #[test]
