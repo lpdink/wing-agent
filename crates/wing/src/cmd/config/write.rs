@@ -5,7 +5,10 @@
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use wing_api_client::models::{SettingKind, SettingNode, SettingsSetRequest, SettingsSetResponse};
+use wing_api_client::ApiClientError;
+use wing_api_client::models::{
+    PathStep, SettingKind, SettingNode, SettingsSetRequest, SettingsSetResponse,
+};
 
 use super::Outcome;
 use super::SettingsApi;
@@ -133,8 +136,33 @@ pub(super) async fn execute_write<B: SettingsApi>(
                 Outcome::refused(stdout)
             }
         }
-        Err(e) => {
-            let (code, message) = api_failure(&e, http_base, "保存配置失败");
+        Err(error) if save_result_unknown(&error) => {
+            let (code, message) = api_failure(&error, http_base, "未收到可确认的保存回执");
+            let message = match &error {
+                ApiClientError::Transport(error) if error.is_timeout() => {
+                    "wing config error: 等待保存回执超时".to_owned()
+                }
+                ApiClientError::Transport(_) | ApiClientError::Deserialize(_) => {
+                    "wing config error: 未收到可确认的保存回执".to_owned()
+                }
+                ApiClientError::Api { status, detail, .. }
+                    if save_detail_contains_value(detail, &current.values)
+                        || save_detail_contains_value(detail, &request.document) =>
+                {
+                    format!("wing config error: 未收到可确认的保存回执（HTTP {status}）")
+                }
+                _ => message,
+            };
+            let (lookup, what) = save_lookup_command(&op, &schema.root);
+            Outcome::failure(
+                code,
+                format!(
+                    "{message}\n保存结果未知，配置可能已写入。请先用 `{lookup}` 核对{what}，再决定是否重试。\n"
+                ),
+            )
+        }
+        Err(error) => {
+            let (code, message) = api_failure(&error, http_base, "保存配置失败");
             let stderr = match &note {
                 Some(note) => format!("{message}\n（改动未写盘：{note}）\n"),
                 None => format!("{message}\n"),
@@ -142,6 +170,72 @@ pub(super) async fn execute_write<B: SettingsApi>(
             Outcome::failure(code, stderr)
         }
     }
+}
+
+fn save_result_unknown(error: &ApiClientError) -> bool {
+    match error {
+        ApiClientError::Transport(error) => {
+            error.is_timeout() || !(error.is_builder() || error.is_connect())
+        }
+        ApiClientError::Api { status, .. } => {
+            // These statuses reject the request before the settings write runs.
+            !matches!(status, 400 | 401 | 403 | 404 | 405 | 409 | 422) && !error.is_setup_mode()
+        }
+        ApiClientError::InvalidApiKey(_) | ApiClientError::Connection(_) => false,
+        ApiClientError::UnexpectedStatus { .. }
+        | ApiClientError::Deserialize(_)
+        | ApiClientError::TooLarge { .. } => true,
+    }
+}
+
+// HTTP error details can include the submitted document or the value it replaced.
+fn save_detail_contains_value(detail: &str, value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields
+            .values()
+            .any(|value| save_detail_contains_value(detail, value)),
+        Value::Array(items) => items
+            .iter()
+            .any(|value| save_detail_contains_value(detail, value)),
+        Value::String(value) => {
+            !value.is_empty()
+                && (detail.contains(value) || {
+                    let escaped = json_string(value);
+                    detail.contains(&escaped[1..escaped.len() - 1])
+                })
+        }
+        Value::Bool(value) => detail.contains(if *value { "true" } else { "false" }),
+        Value::Number(value) => detail.contains(&value.to_string()),
+        Value::Null => false,
+    }
+}
+
+fn save_lookup_command(op: &WriteOp, root: &SettingNode) -> (String, &'static str) {
+    let path = match op {
+        WriteOp::Set { path, .. }
+        | WriteOp::Unset { path }
+        | WriteOp::Add { path, .. }
+        | WriteOp::Remove { path }
+        | WriteOp::Move { path, .. } => path,
+    };
+    let Ok(steps) = plan_steps(root, path) else {
+        return ("wing config list".to_owned(), "当前配置");
+    };
+    let (steps, what) = match (op, steps.split_last()) {
+        (WriteOp::Add { .. }, _) => (&steps[..], "当前列表和下标"),
+        (_, Some((PathStep::Index(_), parents))) => (parents, "当前列表和下标"),
+        _ => (&steps[..], "当前配置"),
+    };
+    if steps.is_empty() || root.strip_root_prefix(steps) != steps {
+        return ("wing config list".to_owned(), what);
+    }
+    let path = doc_edit::format_path(steps);
+    let argument = if steps.iter().all(|step| matches!(step, PathStep::Key(_))) {
+        path
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    };
+    (format!("wing config get {argument} --json"), what)
 }
 
 /// `--json` 输出形状：写命令（`noop` 短路与成功/被拒共用）。
@@ -483,6 +577,54 @@ mod tests {
     use crate::shared::doc_edit::Policy;
     use serde_json::{Value, json};
     use wing_api_client::models::{ReloadResponse, ReloadResultItem};
+
+    #[test]
+    fn save_error_details_detect_nested_and_escaped_values() {
+        let values = json!({"fixture": [r#"sentinel-"quoted""#, 12345, true, null, ""]});
+        for echo in [
+            r#"write error: sentinel-"quoted""#,
+            r#"write error: sentinel-\"quoted\""#,
+            "write error: 12345",
+            "write error: true",
+        ] {
+            assert!(save_detail_contains_value(echo, &values), "{echo}");
+        }
+        assert!(!save_detail_contains_value("fixture write error", &values));
+    }
+
+    #[test]
+    fn save_lookup_uses_the_normalized_list_or_field() {
+        let root = catalog();
+        let remove = WriteOp::Remove {
+            path: "config.providers[00].models[01]".to_owned(),
+        };
+        assert_eq!(
+            save_lookup_command(&remove, &root),
+            (
+                "wing config get 'providers[0].models' --json".to_owned(),
+                "当前列表和下标"
+            )
+        );
+        let field = WriteOp::Set {
+            path: r#"config.providers[00].extra_body["owner's key"]"#.to_owned(),
+            value: Some("sentinel-input".to_owned()),
+            json_value: None,
+        };
+        assert_eq!(
+            save_lookup_command(&field, &root),
+            (
+                r#"wing config get 'providers[0].extra_body["owner'\''s key"]' --json"#.to_owned(),
+                "当前配置"
+            )
+        );
+        let root_only = WriteOp::Unset {
+            path: "config".to_owned(),
+        };
+        assert_eq!(
+            save_lookup_command(&root_only, &root),
+            ("wing config list".to_owned(), "当前配置")
+        );
+    }
 
     // ------------------------------------------------------------
     // 值强制转换表
