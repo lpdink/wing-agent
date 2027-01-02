@@ -437,6 +437,9 @@ pub enum WingEvent {
     /// producer can get wrong.
     #[serde(rename = "ask")]
     Ask {
+        /// Chain-node identity of this ask round, shared by live delivery and replay.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uuid: Option<String>,
         /// Correlation id — echo back via send_message to resolve this ask's
         /// feedback waiter (distinguishes replies under concurrent asks).
         /// Required on the wire (the backend always injects one); an empty value

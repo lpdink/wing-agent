@@ -1246,6 +1246,7 @@ fn test_live_ask_event_renders_and_registers_a_panel() {
     // as replay: the questions shape → a registered, answerable panel.
     let mut app = test_app();
     app.handle_event(WingEvent::Ask {
+        uuid: None,
         tool_call_id: "ask-live".into(),
         questions: vec![AskQuestion {
             id: "q1".into(),
@@ -1281,6 +1282,7 @@ fn an_ask_without_questions_is_answered_cancelled() {
 
     let mut app = test_app();
     app.handle_event(WingEvent::Ask {
+        uuid: None,
         tool_call_id: "ask-empty".into(),
         questions: Vec::new(),
         meta: event_meta(),
@@ -2213,6 +2215,7 @@ fn ask_questions_json() -> serde_json::Value {
 
 fn ask_event() -> WingEvent {
     WingEvent::Ask {
+        uuid: None,
         tool_call_id: "call_ask".into(),
         questions: serde_json::from_value(ask_questions_json()).unwrap(),
         meta: event_meta(),
@@ -2358,6 +2361,7 @@ fn a_bash_confirmation_card_lands_where_live_drew_it() {
         meta: event_meta(),
     });
     live.handle_event(WingEvent::Ask {
+        uuid: None,
         tool_call_id: "call_bash".into(),
         questions: bash_questions(),
         meta: event_meta(),
@@ -2587,6 +2591,7 @@ fn a_bash_confirmation_keeps_its_tool_card() {
         meta: event_meta(),
     });
     app.handle_event(WingEvent::Ask {
+        uuid: None,
         tool_call_id: "call_bash".into(),
         questions: serde_json::from_value(serde_json::json!([
             {
@@ -2737,6 +2742,7 @@ fn an_ask_without_questions_reads_the_same_live_and_from_replay() {
     // otherwise the same session reads differently depending on how you got there.
     let mut live = test_app();
     live.handle_event(WingEvent::Ask {
+        uuid: None,
         tool_call_id: "call_ask".into(),
         questions: Vec::new(),
         meta: event_meta(),
@@ -2952,3 +2958,5 @@ fn drawn_frame(app: &mut App) -> String {
     let buf = term.backend().buffer().clone();
     frame_text(&buf)
 }
+
+mod ask_reconnect;

@@ -96,6 +96,7 @@ pub struct QuestionState {
 /// Interactive state for one ask panel.
 #[derive(Debug, Clone)]
 pub struct AskPanel {
+    pub(crate) event_uuid: Option<String>,
     /// Correlation id echoed back when sending the reply.
     pub tool_call_id: String,
     /// Questions (option-normalized on construction).
@@ -135,6 +136,7 @@ impl AskPanel {
             })
             .collect();
         Self {
+            event_uuid: None,
             tool_call_id,
             questions,
             states,
@@ -144,6 +146,18 @@ impl AskPanel {
             settled: None,
             answer: None,
         }
+    }
+
+    pub(crate) fn with_event_uuid(mut self, uuid: Option<String>) -> Self {
+        self.event_uuid = uuid;
+        self
+    }
+
+    /// Exchange local interaction state between two open panels for the same question set.
+    pub(crate) fn swap_progress(&mut self, previous: &mut Self) {
+        std::mem::swap(&mut self.states, &mut previous.states);
+        std::mem::swap(&mut self.current, &mut previous.current);
+        std::mem::swap(&mut self.confirm_cursor, &mut previous.confirm_cursor);
     }
 
     /// Record the authoritative settlement carried by an `ask_settled` event.

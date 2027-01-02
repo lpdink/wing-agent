@@ -701,6 +701,7 @@ fn handle_wait_event(
             tool_call_id,
             questions,
             meta,
+            ..
         }) => {
             let sid = meta.session_id.unwrap_or_default();
             if pending.remove(&sid) {

@@ -68,6 +68,18 @@ impl AskAnchors {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ReplayedAsks {
+    pub(super) panels: Vec<AskPanel>,
+    pub(super) repeated_uuids: HashSet<String>,
+}
+
+impl ReplayedAsks {
+    pub(super) fn into_pending(self) -> impl Iterator<Item = AskPanel> {
+        self.panels.into_iter().filter(|panel| !panel.is_settled())
+    }
+}
+
 /// Replay durable fact-event nodes onto the message-rendered chat view.
 ///
 /// Capability dispatch — render the types that have a renderer, skip the rest
@@ -84,8 +96,7 @@ impl AskAnchors {
 /// compacted away) falls back to append, mirroring the live-path DiffContent
 /// handler.
 ///
-/// Returns the normalized ask panels it rendered so the caller can register
-/// their answerable flows.
+/// Returns the rendered ask panels that can still accept answers.
 ///
 /// Closes the replay assembly by dropping the separators this two-pass order
 /// made stale ([`ChatView::drop_stale_separators`]): the events pass anchors
@@ -96,7 +107,19 @@ pub fn replay_events(
     events: &[serde_json::Value],
     anchors: &mut AskAnchors,
 ) -> Vec<AskPanel> {
-    let mut asks: Vec<AskPanel> = Vec::new();
+    replay_events_with_asks(chat, events, anchors)
+        .into_pending()
+        .collect()
+}
+
+/// Keep round identity evidence from replay until the app restores progress.
+pub(super) fn replay_events_with_asks(
+    chat: &mut ChatView,
+    events: &[serde_json::Value],
+    anchors: &mut AskAnchors,
+) -> ReplayedAsks {
+    let mut asks = ReplayedAsks::default();
+    let mut seen_rounds = HashSet::new();
     for ev_val in events {
         // Decoded through the shared WingEvent mirror — the event types the
         // frontend does not know fall back to `Unknown` via `#[serde(other)]`.
@@ -131,6 +154,7 @@ pub fn replay_events(
                 }
             }
             WingEvent::Ask {
+                uuid,
                 tool_call_id,
                 questions,
                 ..
@@ -145,13 +169,21 @@ pub fn replay_events(
                     );
                     continue;
                 }
+                if let Some(uuid) = uuid.as_deref().filter(|uuid| !uuid.trim().is_empty())
+                    && !tool_call_id.trim().is_empty()
+                    && !seen_rounds.insert((tool_call_id.clone(), uuid.to_owned()))
+                {
+                    asks.repeated_uuids.insert(uuid.to_owned());
+                    tracing::warn!(%tool_call_id, uuid, "duplicate ask round in session history");
+                    continue;
+                }
                 // Same construction entry as the live path, so the cell
                 // rendering and the registered reply state cannot disagree.
-                let panel = AskPanel::new(tool_call_id, questions);
+                let panel = AskPanel::new(tool_call_id, questions).with_event_uuid(uuid);
                 let at = anchors.position(&panel.tool_call_id);
                 let index = chat.place_ask(panel.clone(), at);
                 anchors.shift(index);
-                asks.push(panel);
+                asks.panels.push(panel);
             }
             WingEvent::AskSettled {
                 tool_call_id,
@@ -163,7 +195,11 @@ pub fn replay_events(
                 // The finished half of an ask round: rendered as a read-only card through the very entry the live lane
                 // uses, so live and resume cannot disagree. Nothing is registered (it was never answerable); the anchor
                 // keeps the card where live drew it.
-                if questions.is_empty() {
+                let pending = asks
+                    .panels
+                    .iter_mut()
+                    .find(|panel| panel.tool_call_id == tool_call_id && !panel.is_settled());
+                if questions.is_empty() && pending.is_none() {
                     // Live answered this one cancelled on the spot and left this
                     // line; the record must leave the same one (nothing else can
                     // render it — an empty card has no questions to draw).
@@ -177,6 +213,8 @@ pub fn replay_events(
                     chat.settle_ask(&tool_call_id, &questions, state, answer.as_deref(), at)
                 {
                     anchors.shift(index);
+                } else if let Some(panel) = pending {
+                    panel.settle(state, answer);
                 }
             }
             // No renderer for this type → skip (forward tolerant).

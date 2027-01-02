@@ -67,6 +67,7 @@ fn turn_result(is_error: bool, result: Option<&str>) -> WingEvent {
 
 fn ask_question_event() -> WingEvent {
     WingEvent::Ask {
+        uuid: None,
         tool_call_id: "ask-q".into(),
         questions: vec![AskQuestion {
             id: "q1".into(),
@@ -81,6 +82,7 @@ fn ask_question_event() -> WingEvent {
 
 fn ask_single_choice_event() -> WingEvent {
     WingEvent::Ask {
+        uuid: None,
         tool_call_id: "ask-bash".into(),
         questions: vec![AskQuestion {
             id: "confirm".into(),
@@ -309,6 +311,7 @@ fn all_whitespace_ask_text_is_dropped_from_the_message() {
     // dropped from the report; the state itself is still reported.
     let mut app = report_app();
     app.handle_event(WingEvent::Ask {
+        uuid: None,
         tool_call_id: "ask-multi".into(),
         questions: vec![AskQuestion {
             id: "q1".into(),
