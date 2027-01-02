@@ -44,7 +44,7 @@ pub struct WatchArgs {
     /// Session to watch (the source: the one whose completion / question wakes you).
     pub session_id: Option<String>,
 
-    /// Where to deliver the wake-up (default: `WING_SESSION_ID`).
+    /// Where to deliver the wake-up (uses `WING_SESSION_ID` only when --to is omitted).
     #[arg(long, value_name = "SID")]
     pub to: Option<String>,
 
