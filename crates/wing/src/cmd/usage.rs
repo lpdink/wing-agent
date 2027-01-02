@@ -27,7 +27,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::Duration as ChronoDuration;
+use chrono::Days;
 use chrono::Local;
 use chrono::NaiveDate;
 use ratatui::style::Style;
@@ -431,24 +431,38 @@ enum When {
     Day(NaiveDate),
 }
 
+// The gateway's _parse_day in libs/core/wing/metrics/report.py uses Python datetime.
+const GATEWAY_MIN_DATE: NaiveDate = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
+const GATEWAY_MAX_DATE: NaiveDate = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
+
 /// 人类写法 → 网关日期。时长写法相对**本地今天**往回减（`7d` = 今天往前 7 天）。
 fn parse_when(raw: &str, today: NaiveDate, field: &str) -> Result<When> {
     let text = raw.trim();
     let lower = text.to_ascii_lowercase();
-    let when = match lower.as_str() {
-        "" => anyhow::bail!("--{field} needs a value: {}", WHEN_FORMS),
-        "all" => When::All,
-        "today" => When::Day(today),
-        "yesterday" => When::Day(today - ChronoDuration::days(1)),
+    let days_before_today = |days| today.checked_sub_days(Days::new(days));
+    let day = match lower.as_str() {
+        "" => anyhow::bail!("--{field} needs a value: {WHEN_FORMS}"),
+        "all" => return Ok(When::All),
+        "today" => Some(today),
+        "yesterday" => days_before_today(1),
         _ => match NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-            Ok(day) => When::Day(day),
+            Ok(day) => Some(day),
             Err(_) => match parse_span(&lower) {
-                Some(days) => When::Day(today - ChronoDuration::days(days)),
-                None => anyhow::bail!("invalid --{field}: {raw:?} (expect {WHEN_FORMS})"),
+                Some(days) => u64::try_from(days).ok().and_then(days_before_today),
+                None => anyhow::bail!(
+                    "invalid --{field}: {raw:?} (expect {WHEN_FORMS} with dates in {GATEWAY_MIN_DATE} to {GATEWAY_MAX_DATE})"
+                ),
             },
         },
     };
-    Ok(when)
+    let day = day
+        .filter(|day| (GATEWAY_MIN_DATE..=GATEWAY_MAX_DATE).contains(day))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid --{field}: {raw:?} (date must be in {GATEWAY_MIN_DATE} to {GATEWAY_MAX_DATE})"
+            )
+        })?;
+    Ok(When::Day(day))
 }
 
 /// `7d` / `4w` / `3m` / `1y` → 天数（`m` = 30 天、`y` = 365 天，够用且不随月份漂移）。
@@ -1303,6 +1317,55 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("--until"), "{error}");
+    }
+
+    #[test]
+    fn both_bounds_accept_the_longest_relative_span_in_the_gateway_range() {
+        let today = date("2026-10-23");
+        let plan = Plan::resolve_at(
+            &UsageOpts {
+                since: "739911d".into(),
+                until: "739911d".into(),
+                ..opts()
+            },
+            today,
+        )
+        .unwrap();
+        assert_eq!(plan.since, "0001-01-01");
+        assert_eq!(plan.until, "0001-01-01");
+    }
+
+    #[test]
+    fn both_bounds_report_dates_outside_the_gateway_range() {
+        let today = date("2026-10-23");
+        for (raw, anchor) in [
+            ("739912d", today),
+            ("100000000d", today),
+            ("9223372036854775807d", today),
+            ("0000-01-01", today),
+            ("-0001-01-01", today),
+            ("+10000-01-01", today),
+            ("yesterday", date("0001-01-01")),
+        ] {
+            let since = UsageOpts {
+                since: raw.into(),
+                ..opts()
+            };
+            let until = UsageOpts {
+                since: "all".into(),
+                until: raw.into(),
+                ..opts()
+            };
+            for (field, bounds) in [("since", since), ("until", until)] {
+                let error = Plan::resolve_at(&bounds, anchor).unwrap_err().to_string();
+                assert_eq!(
+                    error,
+                    format!(
+                        "invalid --{field}: {raw:?} (date must be in 0001-01-01 to 9999-12-31)"
+                    )
+                );
+            }
+        }
     }
 
     #[test]
