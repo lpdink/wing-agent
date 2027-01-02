@@ -87,7 +87,10 @@ pub struct RunArgs {
     #[arg(long = "no-notify")]
     pub no_notify: bool,
 
-    /// Deliver the wake-up to this session instead of `WING_SESSION_ID`.
+    /// Deliver the wake-up to this session. Omit to use `WING_SESSION_ID`.
+    ///
+    /// An empty or whitespace-only value skips this registration. The task
+    /// is still sent, and existing subscriptions can still fire.
     ///
     /// The gateway refuses a target equal to the newly created session (400);
     /// that error is reported verbatim but never fails the launch.
