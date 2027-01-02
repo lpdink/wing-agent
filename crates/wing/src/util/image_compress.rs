@@ -3,7 +3,7 @@
 //! 流程（每一步都只因需求存在；触发通道与 chip 见粘贴通道）：
 //!
 //! ```text
-//! decode          png/jpeg/gif/webp/bmp/tiff（`image` 已开的 codec；GIF 取首帧）
+//! decode          png/jpeg/gif/webp/bmp/tiff（JPEG 应用 EXIF 方向，GIF 取首帧）
 //! → flatten       半透明像素按白底合成（丢 alpha 会变黑边，白底是中性底）
 //! → 尺寸上限      长边 > `max_edge` 时一次性缩到 `max_edge`（等比）
 //! → JPEG(q)       质量 `quality`
@@ -15,11 +15,15 @@
 //!
 //! 本模块是 `ui/image/` 之外唯一直接使用 `image` crate 的地方：纯编解码，与终端图形协议无关。
 
+use std::io::Cursor;
+
 use image::Rgb;
 use image::RgbImage;
 use image::RgbaImage;
-use image::codecs::jpeg::JpegEncoder;
+use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
 use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageResult, Limits};
 
 /// 已知可解码的图片 MIME，按偏好序（png → jpeg → webp → gif → bmp → tiff）。
 ///
@@ -116,13 +120,30 @@ pub fn compress_image(
     input: &[u8],
     opts: &CompressOptions,
 ) -> Result<CompressedImage, CompressError> {
-    let decoded = image::load_from_memory(input).map_err(CompressError::Decode)?;
+    let decoded = decode_for_paste(input).map_err(CompressError::Decode)?;
     let mut rgb = flatten_over_white(&decoded);
     let max_edge = opts.max_edge.max(1);
     if rgb.width().max(rgb.height()) > max_edge {
         rgb = scale_to_long_edge(&rgb, max_edge);
     }
     encode_within_budget(rgb, opts)
+}
+
+fn decode_for_paste(input: &[u8]) -> ImageResult<DynamicImage> {
+    if !matches!(image::guess_format(input), Ok(ImageFormat::Jpeg)) {
+        return image::load_from_memory(input);
+    }
+
+    let mut decoder = JpegDecoder::new(Cursor::new(input))?;
+    // Match ImageReader::decode's preallocation check before calling from_decoder.
+    let mut limits = Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 /// RGBA → RGB：半透明像素按白底合成，`c' = (c·a + 255·(255−a)) / 255`。
@@ -201,9 +222,9 @@ fn encode_jpeg(image: &RgbImage, quality: u8) -> Result<Vec<u8>, CompressError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::DynamicImage;
-    use image::ImageFormat;
+    use image::ImageEncoder;
     use image::Rgba;
+    use image::error::LimitErrorKind;
 
     const WHITE: Rgb<u8> = Rgb([255, 255, 255]);
 
@@ -454,6 +475,161 @@ mod tests {
             image::load_from_memory(&encoded)
                 .unwrap_or_else(|e| panic!("{mime} has no compiled-in codec: {e}"));
         }
+    }
+
+    const CORNERS: [Rgb<u8>; 4] = [
+        Rgb([225, 30, 30]),
+        Rgb([30, 225, 30]),
+        Rgb([30, 30, 225]),
+        Rgb([225, 225, 30]),
+    ];
+    const ROTATE_90_EXIF: &[u8] = &[
+        b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    fn jpeg_fixture(pixels: &RgbImage, exif: Option<&[u8]>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 95);
+        if let Some(exif) = exif {
+            encoder.set_exif_metadata(exif.to_vec()).unwrap();
+        }
+        encoder.encode_image(pixels).unwrap();
+        bytes
+    }
+
+    fn assert_clockwise_corners(out: &CompressedImage) {
+        let pixels = decode(&out.bytes).into_rgb8();
+        let (w, h) = pixels.dimensions();
+        let positions = [
+            (w / 4, h / 4),
+            (3 * w / 4, h / 4),
+            (w / 4, 3 * h / 4),
+            (3 * w / 4, 3 * h / 4),
+        ];
+        for ((x, y), color) in positions.into_iter().zip([2, 0, 3, 1]) {
+            let pixel = pixels.get_pixel(x, y);
+            assert!(
+                pixel
+                    .0
+                    .iter()
+                    .zip(CORNERS[color].0)
+                    .all(|(actual, expected)| actual.abs_diff(expected) < 20),
+                "wrong corner at ({x}, {y}): {pixel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jpeg_orientation_is_applied_before_scaling() {
+        let pixels = RgbImage::from_fn(160, 96, |x, y| CORNERS[(y / 48 * 2 + x / 80) as usize]);
+        let jpeg = jpeg_fixture(&pixels, Some(ROTATE_90_EXIF));
+        let out = compress_image(
+            &jpeg,
+            &CompressOptions {
+                max_edge: 80,
+                ..defaults()
+            },
+        )
+        .unwrap();
+        assert_eq!((out.width, out.height), (48, 80));
+        assert_clockwise_corners(&out);
+    }
+
+    #[test]
+    fn damaged_exif_does_not_reject_decodable_pixels() {
+        let pixels = RgbImage::from_fn(160, 96, |x, y| CORNERS[(y / 48 * 2 + x / 80) as usize]);
+        let mut broken_exif = ROTATE_90_EXIF.to_vec();
+        broken_exif[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let plain = compress_image(&jpeg_fixture(&pixels, None), &defaults()).unwrap();
+        let broken =
+            compress_image(&jpeg_fixture(&pixels, Some(&broken_exif)), &defaults()).unwrap();
+        assert_eq!(
+            broken, plain,
+            "invalid IFD0 offset should leave pixels unchanged"
+        );
+    }
+
+    #[test]
+    fn oriented_jpeg_keeps_its_corners_through_the_byte_budget_ladders() {
+        let mut pixels = noise(800, 480, 19);
+        for ((cx, cy), color) in [(200, 120), (600, 120), (200, 360), (600, 360)]
+            .into_iter()
+            .zip(CORNERS)
+        {
+            for y in cy - 32..cy + 32 {
+                for x in cx - 32..cx + 32 {
+                    pixels.put_pixel(x, y, color);
+                }
+            }
+        }
+        let jpeg = jpeg_fixture(&pixels, Some(ROTATE_90_EXIF));
+        let floor = compress_image(
+            &jpeg,
+            &CompressOptions {
+                quality: QUALITY_FLOOR,
+                ..defaults()
+            },
+        )
+        .unwrap();
+        assert_eq!((floor.width, floor.height), (480, 800));
+        let full_quality = compress_image(&jpeg, &defaults()).unwrap();
+        assert!(full_quality.bytes.len() > floor.bytes.len());
+        let reduced_quality = compress_image(
+            &jpeg,
+            &CompressOptions {
+                max_bytes: floor.bytes.len(),
+                ..defaults()
+            },
+        )
+        .unwrap();
+        assert_eq!((reduced_quality.width, reduced_quality.height), (480, 800));
+        assert!(reduced_quality.bytes.len() <= floor.bytes.len());
+        assert_clockwise_corners(&reduced_quality);
+
+        let max_bytes = floor.bytes.len() / 2;
+        let out = compress_image(
+            &jpeg,
+            &CompressOptions {
+                max_bytes,
+                ..defaults()
+            },
+        )
+        .unwrap();
+        assert!(out.bytes.len() <= max_bytes);
+        assert!((MIN_LONG_EDGE..800).contains(&out.height));
+        assert!(out.width < out.height);
+        assert_clockwise_corners(&out);
+
+        let err = compress_image(
+            &jpeg,
+            &CompressOptions {
+                max_bytes: 16,
+                ..defaults()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CompressError::TooLarge { max_bytes: 16, .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn jpeg_header_over_the_decoded_allocation_budget_is_rejected() {
+        let mut jpeg = jpeg_fixture(&RgbImage::from_pixel(16, 16, WHITE), Some(ROTATE_90_EXIF));
+        let frame = jpeg
+            .windows(2)
+            .position(|marker| marker == [0xff, 0xc0])
+            .unwrap();
+        // The SOF0 header declares three channels, so these dimensions exceed the decoder budget.
+        jpeg[frame + 5..frame + 9].copy_from_slice(&[0x32, 0xc8, 0x36, 0xb0]);
+        let err =
+            compress_image(&jpeg, &defaults()).expect_err("header exceeds decoded byte limit");
+        assert!(
+            matches!(err, CompressError::Decode(image::ImageError::Limits(ref limit))
+            if limit.kind() == LimitErrorKind::InsufficientMemory),
+            "{err:?}"
+        );
     }
 
     #[test]
