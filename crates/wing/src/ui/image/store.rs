@@ -39,15 +39,17 @@ use std::time::SystemTime;
 use ratatui::layout::Size;
 use ratatui_image::sliced::SlicedProtocol;
 
+use crate::render::picture::PictureSource;
+
 use super::encode;
 use super::meta::{self, ImageMeta, Probed, Unavailable};
 use super::place::ReadyImage;
 use super::probe::{CellPixels, ImageProtocol, ImageSupport};
 
-/// Default number of encoded images kept in the LRU.
+/// Default entry limit for a standalone store and minimum entry limit for a viewport store.
 ///
-/// A viewport shows one to three images at a time; eight covers a screenful of scrolling
-/// back and forth, which is as far as "still on screen soon" goes.
+/// A viewport store raises this limit to the number of distinct visible encoding keys when
+/// that number exceeds the default. Both modes apply the byte budget independently.
 pub const DEFAULT_CACHE_ENTRIES: usize = 8;
 
 /// Default approximate memory budget for the LRU.
@@ -79,7 +81,8 @@ pub const MAX_FAILED_ENTRIES: usize = 64;
 /// Store policy: what to cache and what to refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Maximum number of encoded images held in the LRU.
+    /// Entry limit for a standalone store. A viewport store uses the larger of this limit
+    /// and the number of distinct visible encoding keys.
     pub cache_entries: usize,
     /// Approximate maximum bytes of decoded image data held in the LRU.
     pub cache_bytes: usize,
@@ -135,7 +138,8 @@ pub enum ImageState {
     Pending,
     /// Encoded and cached; paint it with [`super::place::paint`].
     Ready(ReadyImage),
-    /// Nothing to draw, ever (for this target size); keep the existing rendering.
+    /// Keep the existing rendering. In viewport mode, `Unavailable::NoSpace` also covers
+    /// a visible encoding that exceeded the cache byte budget. It can recover when space opens.
     Unavailable(Unavailable),
 }
 
@@ -204,45 +208,104 @@ struct Cached {
     key: EncodeKey,
     image: ReadyImage,
     bytes: usize,
+    last_used: u64,
 }
 
-/// LRU over encoded images. Capacity is single digits by design, so a `Vec` scan beats
-/// pulling in a cache crate; index 0 is the least recently used.
+/// Encodings requested by the current viewport. Budget misses only last until
+/// some of these keys leave or the terminal invalidates its encodings.
+#[derive(Default)]
+struct Visible {
+    keys: HashSet<EncodeKey>,
+    over_budget: HashSet<EncodeKey>,
+}
+
 #[derive(Default)]
 struct Cache {
     entries: Vec<Cached>,
+    /// Single-digit caches use the linear lookup. Dense frames need a lookup per anchor.
+    index: Option<HashMap<EncodeKey, usize>>,
     bytes: usize,
+    clock: u64,
 }
 
 impl Cache {
     fn get(&mut self, key: &EncodeKey) -> Option<ReadyImage> {
-        let index = self.entries.iter().position(|entry| &entry.key == key)?;
-        let entry = self.entries.remove(index);
-        let image = entry.image.clone();
-        self.entries.push(entry);
-        Some(image)
+        let index = match &self.index {
+            Some(index) => *index.get(key)?,
+            None => self.entries.iter().position(|entry| &entry.key == key)?,
+        };
+        self.clock += 1;
+        let entry = &mut self.entries[index];
+        entry.last_used = self.clock;
+        Some(entry.image.clone())
     }
 
-    fn put(&mut self, key: EncodeKey, image: ReadyImage, bytes: usize, limits: &Limits) {
-        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
-            self.bytes = self.bytes.saturating_sub(self.entries.remove(index).bytes);
+    fn insert(&mut self, key: EncodeKey, image: ReadyImage, bytes: usize) {
+        // Requests only enqueue cache misses, with at most one in-flight job per key.
+        self.clock += 1;
+        if let Some(index) = &mut self.index {
+            index.insert(key.clone(), self.entries.len());
         }
-        self.entries.push(Cached { key, image, bytes });
+        self.entries.push(Cached {
+            key,
+            image,
+            bytes,
+            last_used: self.clock,
+        });
         self.bytes = self.bytes.saturating_add(bytes);
-        // Always keep the entry we just inserted: a single image larger than the whole budget
-        // must still be cached, or every frame would re-encode it.
-        let max_entries = limits.cache_entries.max(1);
-        while self.entries.len() > max_entries
-            || (self.bytes > limits.cache_bytes && self.entries.len() > 1)
-        {
-            let evicted = self.entries.remove(0);
-            self.bytes = self.bytes.saturating_sub(evicted.bytes);
-        }
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.bytes = 0;
+    fn trim(&mut self, limits: Limits, mut visible: Option<&mut Visible>) {
+        let max_entries = limits
+            .cache_entries
+            .max(1)
+            .max(visible.as_ref().map_or(0, |v| v.keys.len()));
+        if self.entries.len() <= max_entries
+            && (self.bytes <= limits.cache_bytes || self.entries.len() <= 1)
+        {
+            if self.index.is_none() && self.entries.len() > DEFAULT_CACHE_ENTRIES {
+                self.reindex();
+            }
+            return;
+        }
+        // Offscreen encodings go first. Among equally visible entries, keep the most recent.
+        self.entries.sort_unstable_by_key(|entry| {
+            (
+                visible
+                    .as_ref()
+                    .is_some_and(|v| v.keys.contains(&entry.key)),
+                entry.last_used,
+            )
+        });
+        let mut evict = 0;
+        // Keep one entry even if the image itself exceeds the byte budget.
+        while self.entries.len() - evict > max_entries
+            || (self.bytes > limits.cache_bytes && self.entries.len() - evict > 1)
+        {
+            self.bytes = self.bytes.saturating_sub(self.entries[evict].bytes);
+            evict += 1;
+        }
+        for entry in self.entries.drain(..evict) {
+            if let Some(visible) = &mut visible
+                && visible.keys.contains(&entry.key)
+            {
+                visible.over_budget.insert(entry.key);
+            }
+        }
+        if self.entries.capacity() / 2 > max_entries {
+            self.entries.shrink_to(max_entries);
+        }
+        self.reindex();
+    }
+
+    fn reindex(&mut self) {
+        self.index = (self.entries.len() > DEFAULT_CACHE_ENTRIES).then(|| {
+            self.entries
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| (entry.key.clone(), i))
+                .collect()
+        });
     }
 }
 
@@ -302,6 +365,7 @@ pub struct ImageStore {
     limits: Limits,
     metas: HashMap<PathBuf, MetaSlot>,
     cache: Cache,
+    visible: Option<Visible>,
     in_flight: HashSet<EncodeKey>,
     failed: HashMap<EncodeKey, Unavailable>,
     /// The generation counter: bumped by `invalidate` / `reset`, shared with the worker (so
@@ -347,6 +411,7 @@ impl ImageStore {
             limits: config.limits,
             metas: HashMap::new(),
             cache: Cache::default(),
+            visible: None,
             in_flight: HashSet::new(),
             failed: HashMap::new(),
             generation,
@@ -413,6 +478,48 @@ impl ImageStore {
         }
     }
 
+    /// Opt into viewport retention and replace the previous frame's demand. File keys
+    /// use only memoised headers here. An anchor with an unresolved header joins once
+    /// the probe lands and the next frame observes it.
+    pub(crate) fn observe_visible<'a>(
+        &mut self,
+        pictures: impl IntoIterator<Item = (&'a PictureSource, Size)>,
+    ) {
+        let keys: HashSet<_> = pictures
+            .into_iter()
+            .filter_map(|(source, target)| {
+                if target.width == 0 || target.height == 0 {
+                    return None;
+                }
+                match source {
+                    PictureSource::File(path) => match self.step(path) {
+                        Step::Known { canonical, meta } => {
+                            Some(self.encode_key(canonical, meta, target))
+                        }
+                        _ => None,
+                    },
+                    PictureSource::Media(id) => Some(self.media_key(id, target)),
+                }
+            })
+            .collect();
+        let visible = self.visible.get_or_insert_with(Visible::default);
+        if !visible.over_budget.is_empty() && !visible.keys.is_subset(&keys) {
+            let freed_space = self
+                .cache
+                .entries
+                .iter()
+                .any(|entry| visible.keys.contains(&entry.key) && !keys.contains(&entry.key));
+            if freed_space {
+                visible.over_budget = HashSet::new();
+            } else {
+                visible.over_budget.retain(|key| keys.contains(key));
+                visible.over_budget.shrink_to(keys.len());
+            }
+        }
+        visible.keys = keys;
+        self.cache.trim(self.limits, Some(visible));
+    }
+
     /// Non-blocking lookup of an encoded image sized for `target` cells.
     ///
     /// Repeat calls within the same frame are free: a path already being probed or encoded
@@ -440,14 +547,8 @@ impl ImageStore {
             Step::Unavailable(reason) => ImageState::Unavailable(reason),
             Step::Known { canonical, meta } => {
                 let key = self.encode_key(canonical, meta, target);
-                if let Some(image) = self.cache.get(&key) {
-                    return ImageState::Ready(image);
-                }
-                if let Some(reason) = self.failed.get(&key) {
-                    return ImageState::Unavailable(reason.clone());
-                }
-                if self.in_flight.contains(&key) {
-                    return ImageState::Pending;
+                if let Some(state) = self.encode_state(&key) {
+                    return state;
                 }
                 if self.enqueue_encode(path, target, key).is_none() {
                     return ImageState::Unavailable(Unavailable::WorkerFailed);
@@ -477,14 +578,8 @@ impl ImageStore {
             return ImageState::Unavailable(Unavailable::NoSpace);
         }
         let key = self.media_key(media_id, target);
-        if let Some(image) = self.cache.get(&key) {
-            return ImageState::Ready(image);
-        }
-        if let Some(reason) = self.failed.get(&key) {
-            return ImageState::Unavailable(reason.clone());
-        }
-        if self.in_flight.contains(&key) {
-            return ImageState::Pending;
+        if let Some(state) = self.encode_state(&key) {
+            return state;
         }
         if self
             .enqueue_encode_bytes(Arc::clone(bytes), target, key)
@@ -493,6 +588,23 @@ impl ImageStore {
             return ImageState::Unavailable(Unavailable::WorkerFailed);
         }
         ImageState::Pending
+    }
+
+    fn encode_state(&mut self, key: &EncodeKey) -> Option<ImageState> {
+        if let Some(image) = self.cache.get(key) {
+            return Some(ImageState::Ready(image));
+        }
+        if let Some(reason) = self.failed.get(key) {
+            return Some(ImageState::Unavailable(reason.clone()));
+        }
+        if self
+            .visible
+            .as_ref()
+            .is_some_and(|visible| visible.over_budget.contains(key))
+        {
+            return Some(ImageState::Unavailable(Unavailable::NoSpace));
+        }
+        self.in_flight.contains(key).then_some(ImageState::Pending)
     }
 
     /// Move finished worker results into the cache.
@@ -539,7 +651,10 @@ impl ImageStore {
     /// of images and re-encoding them costs milliseconds, so the whole-store clear is the
     /// accepted price (a per-path variant would need per-path generations to be sound).
     pub fn invalidate(&mut self) {
-        self.cache.clear();
+        self.cache = Cache::default();
+        if let Some(visible) = &mut self.visible {
+            *visible = Visible::default();
+        }
         self.failed.clear();
         self.bump_generation();
     }
@@ -755,6 +870,14 @@ impl ImageStore {
                 self.in_flight.remove(&key);
                 match result {
                     Ok(protocol) => {
+                        // Work queued before scrolling must not displace a visible image.
+                        if self
+                            .visible
+                            .as_ref()
+                            .is_some_and(|visible| !visible.keys.contains(&key))
+                        {
+                            return false;
+                        }
                         let kind = self.support.protocol().unwrap_or(ImageProtocol::Kitty);
                         let image = ReadyImage::new(
                             protocol,
@@ -763,7 +886,8 @@ impl ImageStore {
                             done.generation,
                         );
                         let bytes = self.footprint_bytes(image.size());
-                        self.cache.put(key, image, bytes, &self.limits);
+                        self.cache.insert(key, image, bytes);
+                        self.cache.trim(self.limits, self.visible.as_mut());
                         true
                     }
                     Err(reason) => {
@@ -1985,6 +2109,337 @@ mod tests {
             ImageState::Unavailable(Unavailable::Disabled)
         ));
         assert_eq!(store.stats().in_flight, 0);
+    }
+
+    #[test]
+    fn the_standalone_cache_keeps_its_fixed_entry_budget() {
+        for files in [true, false] {
+            for (positions, unique) in [(8, 8), (9, 8), (9, 9), (10, 10), (16, 16)] {
+                check_small_image_frames(files, positions, unique, false);
+            }
+        }
+    }
+
+    #[test]
+    fn all_small_viewport_encodings_stay_ready_without_worker_wakes() {
+        for files in [true, false] {
+            for (positions, unique) in [(8, 8), (9, 8), (9, 9), (10, 10), (16, 16)] {
+                check_small_image_frames(files, positions, unique, true);
+            }
+        }
+    }
+
+    fn check_small_image_frames(files: bool, positions: usize, unique: usize, viewport: bool) {
+        let dir = TempDir::new("dense-viewport");
+        let (mut store, wakes) = store_with_completion_wakes(Limits::default());
+        let sources: Vec<_> = (0..unique)
+            .map(|i| {
+                if files {
+                    let path = fixture(&dir, &format!("figure-{i}.png"), 16, 16);
+                    assert_eq!(store.meta(&path), MetaState::Unknown);
+                    PictureSource::File(path)
+                } else {
+                    PictureSource::Media(format!("object-{i}"))
+                }
+            })
+            .collect();
+        if files {
+            drain_completions(&mut store, &wakes, unique);
+        }
+        let target = Size::new(85, 1);
+        let bytes = png_bytes(16, 16);
+        for round in 0..=32 {
+            if viewport {
+                store.observe_visible((0..positions).map(|i| (&sources[i % unique], target)));
+            }
+            let ready = (0..positions)
+                .filter(|i| {
+                    matches!(
+                        request_picture(&mut store, &sources[i % unique], target, &bytes),
+                        ImageState::Ready(_)
+                    )
+                })
+                .count();
+            let queued = if round == 0 {
+                unique
+            } else if viewport {
+                0
+            } else {
+                unique.saturating_sub(DEFAULT_CACHE_ENTRIES)
+            };
+            let expected_ready = if round == 0 { 0 } else { positions - queued };
+            assert_eq!(
+                ready, expected_ready,
+                "files={files}, unique={unique}, round={round}"
+            );
+            assert_eq!(store.stats().in_flight, queued);
+            drain_completions(&mut store, &wakes, queued);
+            let expected_cached = if viewport {
+                unique
+            } else {
+                unique.min(DEFAULT_CACHE_ENTRIES)
+            };
+            assert_eq!(store.stats().cached, expected_cached);
+            assert_eq!(store.stats().cached_bytes, expected_cached * 1600);
+        }
+        if viewport && unique > DEFAULT_CACHE_ENTRIES + 1 {
+            store.observe_visible(sources[1..].iter().map(|source| (source, target)));
+            assert_eq!(store.stats().cached, unique - 1);
+            let index = store
+                .cache
+                .index
+                .as_ref()
+                .expect("dense cache retains its index");
+            for (key, position) in index {
+                assert_eq!(&store.cache.entries[*position].key, key);
+            }
+            for source in &sources[1..] {
+                assert!(matches!(
+                    request_picture(&mut store, source, target, &bytes),
+                    ImageState::Ready(_)
+                ));
+            }
+            drain_completions(&mut store, &wakes, 0);
+        }
+        if viewport {
+            store.observe_visible([]);
+            assert_eq!(store.stats().cached, unique.min(DEFAULT_CACHE_ENTRIES));
+            assert!(store.cache.index.is_none());
+        }
+    }
+
+    fn store_with_completion_wakes(limits: Limits) -> (ImageStore, Receiver<()>) {
+        let (wake_tx, wakes) = mpsc::channel();
+        let waker = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        (store_with(ImageProtocol::Kitty, limits, Some(waker)), wakes)
+    }
+
+    fn request_picture(
+        store: &mut ImageStore,
+        source: &PictureSource,
+        target: Size,
+        bytes: &Arc<Vec<u8>>,
+    ) -> ImageState {
+        match source {
+            PictureSource::File(path) => store.request(path, target),
+            PictureSource::Media(id) => store.request_media(id, target, bytes),
+        }
+    }
+
+    fn drain_completions(store: &mut ImageStore, wakes: &Receiver<()>, count: usize) {
+        for _ in 0..count {
+            wakes
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker completion");
+        }
+        assert_eq!(store.poll(), count > 0);
+        assert_eq!(store.stats().in_flight, 0);
+        assert_eq!(wakes.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn interleaved_viewport_results_cannot_be_displaced_by_a_late_offscreen_result() {
+        let (mut store, wakes) = store_with_completion_wakes(Limits::default());
+        let target = Size::new(85, 1);
+        let bytes = png_bytes(16, 16);
+        let sources: Vec<_> = (0..10)
+            .map(|id| PictureSource::Media(id.to_string()))
+            .collect();
+        let frames = sources.iter().map(|source| (source, target));
+        store.observe_visible(frames.clone().take(8));
+        for source in &sources[..8] {
+            assert!(matches!(
+                request_picture(&mut store, source, target, &bytes),
+                ImageState::Pending
+            ));
+        }
+        for remaining in (0..8).rev() {
+            wakes
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker completion");
+            let done = store.done.try_recv().expect("completed result");
+            assert!(store.absorb(done));
+            assert_eq!(store.stats().in_flight, remaining);
+            store.observe_visible(frames.clone().take(8));
+            for source in &sources[..8] {
+                request_picture(&mut store, source, target, &bytes);
+            }
+            assert_eq!(store.stats().in_flight, remaining);
+        }
+        store.observe_visible(frames.clone());
+        for source in &sources[8..] {
+            assert!(matches!(
+                request_picture(&mut store, source, target, &bytes),
+                ImageState::Pending
+            ));
+        }
+        store.observe_visible(frames.clone().take(9));
+        for kept in [true, false] {
+            wakes
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker completion");
+            let done = store.done.try_recv().expect("completed result");
+            assert_eq!(store.absorb(done), kept);
+        }
+        assert_eq!(store.stats().cached, 9);
+        for source in &sources[..9] {
+            assert!(matches!(
+                request_picture(&mut store, source, target, &bytes),
+                ImageState::Ready(_)
+            ));
+        }
+        drain_completions(&mut store, &wakes, 0);
+
+        // Keep the visible least recently used image when the dense viewport shrinks.
+        store.observe_visible(frames.take(1));
+        assert_eq!(store.stats().cached, DEFAULT_CACHE_ENTRIES);
+        assert!(matches!(
+            request_picture(&mut store, &sources[0], target, &bytes),
+            ImageState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn the_byte_budget_leaves_a_stable_caption_until_room_opens() {
+        let limits = Limits {
+            cache_bytes: 2000,
+            ..Limits::default()
+        };
+        let (mut store, wakes) = store_with_completion_wakes(limits);
+        let target = Size::new(85, 1);
+        let bytes = png_bytes(16, 16);
+        let a = PictureSource::Media("a".into());
+        let b = PictureSource::Media("b".into());
+        let c = PictureSource::Media("c".into());
+        store.observe_visible([(&a, target), (&b, target), (&c, target)]);
+        for source in [&a, &b, &c] {
+            assert!(matches!(
+                request_picture(&mut store, source, target, &bytes),
+                ImageState::Pending
+            ));
+        }
+        drain_completions(&mut store, &wakes, 3);
+        // Moving a caption out of view leaves the same bytes occupied on screen.
+        store.observe_visible([(&a, target), (&c, target)]);
+        for _ in 0..32 {
+            store.observe_visible([(&a, target), (&c, target)]);
+            assert!(matches!(
+                request_picture(&mut store, &a, target, &bytes),
+                ImageState::Unavailable(Unavailable::NoSpace)
+            ));
+            assert!(matches!(
+                request_picture(&mut store, &c, target, &bytes),
+                ImageState::Ready(_)
+            ));
+            assert_eq!(store.stats().cached, 1);
+            assert_eq!(store.stats().cached_bytes, 1600);
+            assert_eq!(store.stats().failed, 0);
+            drain_completions(&mut store, &wakes, 0);
+        }
+        store.observe_visible([(&a, target)]);
+        assert!(matches!(
+            request_picture(&mut store, &a, target, &bytes),
+            ImageState::Pending
+        ));
+        drain_completions(&mut store, &wakes, 1);
+        assert!(matches!(
+            request_picture(&mut store, &a, target, &bytes),
+            ImageState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn viewport_invalidation_revokes_handles_and_ignores_an_old_result_for_the_same_key() {
+        let (mut store, wakes) = store_with_completion_wakes(Limits {
+            cache_bytes: 1,
+            ..Limits::default()
+        });
+        let target = Size::new(85, 1);
+        let bytes = png_bytes(16, 16);
+        let a = PictureSource::Media("a".into());
+        let b = PictureSource::Media("b".into());
+        let view = [(&a, target), (&b, target)];
+        store.observe_visible(view);
+        request_picture(&mut store, &a, target, &bytes);
+        drain_completions(&mut store, &wakes, 1);
+        let ImageState::Ready(old) = request_picture(&mut store, &a, target, &bytes) else {
+            panic!("the single oversized picture must fit");
+        };
+        assert_eq!(store.stats().cached_bytes, 1600);
+        request_picture(&mut store, &b, target, &bytes);
+        wakes
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old result");
+        store.invalidate();
+        assert!(!old.is_current());
+        store.observe_visible(view);
+        request_picture(&mut store, &b, target, &bytes);
+        let done = store.done.try_recv().expect("old result first");
+        assert!(!store.absorb(done));
+        assert_eq!(store.stats().in_flight, 1);
+        assert_eq!(store.stats().cached, 0);
+        drain_completions(&mut store, &wakes, 1);
+        assert!(matches!(
+            request_picture(&mut store, &b, target, &bytes),
+            ImageState::Ready(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn viewport_aliases_join_when_probed_and_follow_a_file_refresh() {
+        let dir = TempDir::new("visible-alias");
+        let original = fixture(&dir, "original.png", 16, 16);
+        let alias = dir.path().join("alias.png");
+        std::os::unix::fs::symlink(&original, &alias).expect("alias");
+        let sources = [
+            PictureSource::File(original.clone()),
+            PictureSource::File(alias.clone()),
+        ];
+        let (mut store, wakes) = store_with_completion_wakes(Limits::default());
+        let target = Size::new(85, 1);
+        let bytes = png_bytes(16, 16);
+        let frames = sources.iter().map(|source| (source, target));
+        for (width, expected) in [(16, 2), (32, 4)] {
+            store.observe_visible(frames.clone());
+            assert!(store.visible.as_ref().expect("viewport").keys.is_empty());
+            for source in &sources {
+                assert!(matches!(
+                    request_picture(&mut store, source, target, &bytes),
+                    ImageState::Pending
+                ));
+            }
+            drain_completions(&mut store, &wakes, 2);
+            store.observe_visible(frames.clone());
+            assert_eq!(store.visible.as_ref().expect("viewport").keys.len(), 1);
+            for source in &sources {
+                assert!(matches!(
+                    request_picture(&mut store, source, target, &bytes),
+                    ImageState::Pending
+                ));
+            }
+            assert_eq!(store.stats().in_flight, 1);
+            drain_completions(&mut store, &wakes, 1);
+            for source in &sources {
+                let ImageState::Ready(image) = request_picture(&mut store, source, target, &bytes)
+                else {
+                    panic!("alias encoding missing");
+                };
+                assert_eq!(image.size().width, expected);
+            }
+            if width == 16 {
+                write_png_fixture(&original, 32, 16);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&original)
+                    .expect("rewritten file")
+                    .set_modified(SystemTime::now() + Duration::from_secs(60))
+                    .expect("new version");
+                store.refresh(&alias);
+            }
+        }
     }
 
     /// 预算常量本身：它们是**契约**（压力用例按这几个数断言），不是随手可调的旋钮 ——
