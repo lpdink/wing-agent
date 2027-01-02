@@ -1089,26 +1089,165 @@ async fn session_list_maps_filters_and_paginates() {
                 .await?;
             assert!(other.sessions.is_empty(), "前缀不命中");
 
-            // 越界 offset：空页 + 无游标（不是错误）。
-            let beyond = connection
-                .send_request(ListSessionsRequest::new().cursor("999"))
-                .block_task()
-                .await?;
-            assert!(beyond.sessions.is_empty());
-            assert!(beyond.next_cursor.is_none());
-
-            // 非法游标：invalid params。
-            let error = connection
-                .send_request(ListSessionsRequest::new().cursor("not-a-cursor"))
-                .block_task()
-                .await
-                .expect_err("非法 cursor 必须报错");
-            assert_eq!(error.code, ErrorCode::InvalidParams);
+            for cursor in ["999", "not-a-cursor", ""] {
+                let error = connection
+                    .send_request(ListSessionsRequest::new().cursor(cursor))
+                    .block_task()
+                    .await
+                    .expect_err("未签发的游标必须报错");
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+                assert!(error.message.contains("Omit cursor"));
+            }
             Ok(())
         },
     )
     .await
     .expect("session/list 场景");
+    assert_eq!(gateway.requests_for("/api/session/list").len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_interleaves_filtered_snapshots_and_retries_over_stdio() {
+    const A: &str = "/synthetic/a";
+    const B: &str = "/synthetic/b";
+    const LIST: &str = "/api/session/list";
+    const TIME: &str = "2026-01-02T03:04:05";
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let timestamp = chrono::NaiveDateTime::parse_from_str(TIME, "%Y-%m-%dT%H:%M:%S")
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .earliest()
+        .unwrap()
+        .to_rfc3339();
+    let row = |i: usize, cwd: &str| {
+        session_row(
+            &format!("s{i:04}"),
+            Some(&format!("标题 {i}")),
+            Some(cwd),
+            Some(TIME),
+        )
+    };
+    let entry = |i: usize, cwd: &str| {
+        json!({"sessionId": format!("s{i:04}"), "title": format!("标题 {i}"),
+               "cwd": cwd, "updatedAt": timestamp})
+    };
+    let mut rows: Vec<_> = (0..101)
+        .flat_map(|i| [row(i, A), row(i + 101, B)])
+        .collect();
+    rows.extend([
+        session_row("missing", None, None, None),
+        session_row("relative", None, Some("relative/dir"), None),
+    ]);
+    gateway.set_sessions(rows.clone());
+
+    let init = |id| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "initialize",
+                            "params": {"protocolVersion": 1, "clientCapabilities": {}}})
+    };
+    let list = |id: u64, params| json!({"jsonrpc": "2.0", "id": id, "method": "session/list", "params": params});
+    let mut agent = RawAgent::spawn(&home);
+    agent.send(init(1)).await;
+    assert!(agent.next_frame().await.get("result").is_some());
+    agent.send(list(2, json!({"cwd": A}))).await;
+    let old = agent.next_frame().await;
+    assert_eq!(old["id"], 2);
+    assert_eq!(
+        old["result"]["sessions"],
+        json!((0..100).map(|i| entry(i, A)).collect::<Vec<_>>())
+    );
+    let cursor = old["result"]["nextCursor"].as_str().unwrap();
+    assert_eq!(gateway.requests_for(LIST).len(), 1);
+
+    let mut promoted = rows.remove(200);
+    promoted["status"] = json!("idle");
+    rows.insert(0, promoted);
+    gateway.set_sessions(rows);
+    agent.send(list(3, json!({"cwd": A}))).await;
+    agent.send(list(4, json!({"cwd": B}))).await;
+    agent.send(list(5, json!({"cursor": cursor}))).await;
+    agent
+        .send(list(6, json!({"cursor": cursor, "cwd": format!("{A}/")})))
+        .await;
+    let mut received = BTreeMap::new();
+    for _ in 0..4 {
+        let frame = agent.next_frame().await;
+        assert!(
+            received
+                .insert(frame["id"].as_u64().unwrap(), frame)
+                .is_none()
+        );
+    }
+    let new_a = &received[&3]["result"];
+    let first_b = &received[&4]["result"];
+    assert_eq!(
+        new_a["sessions"],
+        json!(
+            std::iter::once(100)
+                .chain(0..99)
+                .map(|i| entry(i, A))
+                .collect::<Vec<_>>()
+        )
+    );
+    assert_eq!(
+        first_b["sessions"],
+        json!((101..201).map(|i| entry(i, B)).collect::<Vec<_>>())
+    );
+    assert_eq!(received[&5]["result"], json!({"sessions": [entry(100, A)]}));
+    assert_eq!(received[&6]["result"], received[&5]["result"]);
+    assert_eq!(gateway.requests_for(LIST).len(), 3);
+
+    for (id, page, last, cwd) in [(7, new_a, 99, A), (8, first_b, 201, B)] {
+        let next = page["nextCursor"].as_str().unwrap();
+        assert_ne!(next, cursor);
+        agent.send(list(id, json!({"cursor": next}))).await;
+        let frame = agent.next_frame().await;
+        assert_eq!(frame["id"], id);
+        assert_eq!(frame["result"], json!({"sessions": [entry(last, cwd)]}));
+    }
+    let assert_invalid_cursor = |response: Value, id: u64| {
+        assert_eq!(response["id"], id);
+        assert_eq!(response["error"]["code"], -32602);
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Omit cursor")
+        );
+    };
+    for (id, cwd) in [(9, B), (10, "/synthetic/a/sub")] {
+        agent
+            .send(list(id, json!({"cursor": cursor, "cwd": cwd})))
+            .await;
+        assert_invalid_cursor(agent.next_frame().await, id);
+    }
+    agent.send(list(11, json!({"cursor": cursor}))).await;
+    assert_eq!(agent.next_frame().await["result"], received[&5]["result"]);
+    assert_eq!(gateway.requests_for(LIST).len(), 3);
+
+    for id in [12, 13] {
+        agent.send(list(id, json!({"cwd": A}))).await;
+        let frame = agent.next_frame().await;
+        assert_eq!(frame["id"], id);
+        assert_eq!(frame["result"]["sessions"], new_a["sessions"]);
+    }
+    agent
+        .send(list(14, json!({"cursor": new_a["nextCursor"]})))
+        .await;
+    assert_invalid_cursor(agent.next_frame().await, 14);
+    agent.send(list(15, json!({"cursor": cursor}))).await;
+    assert_eq!(agent.next_frame().await["result"], received[&5]["result"]);
+    agent.shutdown().await;
+
+    let mut next_connection = RawAgent::spawn(&home);
+    next_connection.send(init(1)).await;
+    assert!(next_connection.next_frame().await.get("result").is_some());
+    next_connection
+        .send(list(2, json!({"cursor": cursor})))
+        .await;
+    assert_invalid_cursor(next_connection.next_frame().await, 2);
+    assert_eq!(gateway.requests_for(LIST).len(), 5);
+    next_connection.shutdown().await;
 }
 
 // ============================================================
