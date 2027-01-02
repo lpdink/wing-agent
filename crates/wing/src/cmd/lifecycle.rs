@@ -26,11 +26,13 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::Args;
 use serde::Serialize;
+use wing_api_client::ApiClientError;
 use wing_api_client::models::CreateSessionRequest;
 
 use super::common;
@@ -180,12 +182,14 @@ struct ResumeOutput {
     /// Runtime state after hydration (idle / working / waiting); empty when
     /// the info read failed (the hydrate itself succeeded).
     status: String,
-    /// Call name of the bound model.
+    /// Call name of the bound model. Empty when the info read failed.
     model: String,
     /// Reference word of the bound model (null when unresolvable).
     model_id: Option<String>,
-    message_count: i64,
-    total_tokens: i64,
+    /// Message count from the summary. Null when the summary is unavailable.
+    message_count: Option<i64>,
+    /// Token count from the summary. Null when the summary is unavailable.
+    total_tokens: Option<i64>,
 }
 
 /// Entry point for `wing resume`.
@@ -218,12 +222,12 @@ async fn resume_inner(session_id: &str) -> Result<ResumeOutput> {
                 info.status,
                 info.model,
                 info.model_id,
-                info.context_stats.message_count,
-                info.context_stats.total_tokens,
+                Some(info.context_stats.message_count),
+                Some(info.context_stats.total_tokens),
             ),
-            Err(e) => {
-                tracing::warn!("resume: session info unavailable: {e}");
-                (String::new(), String::new(), None, 0, 0)
+            Err(error) => {
+                warn_resume_summary(error);
+                (String::new(), String::new(), None, None, None)
             }
         };
 
@@ -237,6 +241,53 @@ async fn resume_inner(session_id: &str) -> Result<ResumeOutput> {
         message_count,
         total_tokens,
     })
+}
+
+fn warn_resume_summary(error: ApiClientError) {
+    let (reason, transport_error) = match error {
+        ApiClientError::Api { status, .. } => (format!("HTTP {status}"), None),
+        ApiClientError::Transport(error) => {
+            let reason = if error.is_decode() {
+                "unreadable gateway response"
+            } else {
+                "gateway request failed"
+            };
+            (reason.to_owned(), Some(error.without_url()))
+        }
+        ApiClientError::Deserialize(_) => ("unreadable gateway response".into(), None),
+        _ => ("gateway request failed".into(), None),
+    };
+    tracing::warn!(%reason, ?transport_error, "resume: session info unavailable");
+
+    #[cfg(unix)]
+    let _sigpipe = ResumeWarningSigpipe::ignore();
+    let _ = writeln!(
+        io::stderr(),
+        "wing resume warning: session restored, but summary unavailable ({reason}). \
+         For details, run `wing info <SID>` with the session ID from the receipt."
+    );
+}
+
+/// Keep a closed stderr pipe from interrupting the later receipt on stdout.
+#[cfg(unix)]
+struct ResumeWarningSigpipe(libc::sighandler_t);
+
+#[cfg(unix)]
+impl ResumeWarningSigpipe {
+    fn ignore() -> Self {
+        // SAFETY: SIG_IGN installs no callback. This guard is held only during a synchronous CLI write.
+        Self(unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ResumeWarningSigpipe {
+    fn drop(&mut self) {
+        if self.0 != libc::SIG_ERR {
+            // SAFETY: Restore the valid previous disposition returned by signal for this signal.
+            unsafe { libc::signal(libc::SIGPIPE, self.0) };
+        }
+    }
 }
 
 fn print_resume(output: &ResumeOutput) {
@@ -263,8 +314,16 @@ fn format_resume(output: &ResumeOutput) -> String {
     if let Some(workspace) = &output.workspace {
         text.push_str(&format!("workspace:   {workspace}\n"));
     }
-    text.push_str(&format!("messages:    {}\n", output.message_count));
-    text.push_str(&format!("tokens:      {}\n", output.total_tokens));
+    let display_count =
+        |count: Option<i64>| count.map_or_else(|| "unknown".to_owned(), |count| count.to_string());
+    text.push_str(&format!(
+        "messages:    {}\n",
+        display_count(output.message_count)
+    ));
+    text.push_str(&format!(
+        "tokens:      {}\n",
+        display_count(output.total_tokens)
+    ));
     text
 }
 
@@ -281,8 +340,8 @@ mod tests {
             status: "idle".into(),
             model: "dfmodel-2026".into(),
             model_id: Some("ds-flash".into()),
-            message_count: 12,
-            total_tokens: 3456,
+            message_count: Some(12),
+            total_tokens: Some(3456),
         };
         let text = format_resume(&output);
         assert!(text.contains("session_id:  s1"), "{text}");
@@ -294,7 +353,6 @@ mod tests {
         assert!(text.contains("messages:    12"), "{text}");
         assert!(text.contains("tokens:      3456"), "{text}");
 
-        // info 读失败的降级形态：status / model 行不出现，可确认的部分照常。
         let bare = ResumeOutput {
             session_id: "s1".into(),
             template_name: None,
@@ -302,13 +360,15 @@ mod tests {
             status: String::new(),
             model: String::new(),
             model_id: None,
-            message_count: 0,
-            total_tokens: 0,
+            message_count: None,
+            total_tokens: None,
         };
         let text = format_resume(&bare);
         assert!(!text.contains("status:"), "{text}");
+        assert!(text.contains("model:       -"), "{text}");
         assert!(text.contains("session_id:  s1"), "{text}");
-        assert!(text.contains("messages:    0"), "{text}");
+        assert!(text.contains("messages:    unknown"), "{text}");
+        assert!(text.contains("tokens:      unknown"), "{text}");
     }
 
     /// `wing new` 的文本回执带读回的标题（`title:` 那一行只在有名字时出现）。
