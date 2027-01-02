@@ -1,56 +1,71 @@
-//! End-to-end: the first-run preflight's degradation path, driven through the real binary.
+//! Exercise configuration preflight through the stdio, ACP and TUI entry points.
 //!
-//! `wing` / `wing -p` (stdio) / `wing acp` 共用同一次预检（`cmd/setup.rs` 的
-//! `preflight_or_report`）。两条硬红线只有**真进程**能钉住 —— `ExitCode` 在 stable 上
-//! 读不回来（`ExitCode::to_i32` 是 unstable），stdout 的"零字节"也必须由管道实测：
-//!
-//! 1. 配置不可用 ⇒ stdio / ACP 只写 **stderr** 并退出 **78**（`EX_CONFIG`），stdout
-//!    **一个字节都不能有** —— 那是 NDJSON 帧 / JSON-RPC 消息的通道，写一个字节就是协议污染。
-//! 2. 配置可用 ⇒ 照常走今天的启动链（不 78、不打降级报告），预检是纯增量能力。
-//!
-//! 假网关只答 `/api/health`、`/api/settings/status`、`/api/settings/get`；
-//! `/ws` 回 400，用来观察预检放行后是否实际尝试了握手。
+//! For stdio and ACP, an unusable config must produce a single stderr report and
+//! exit 78 without writing protocol bytes to stdout or attempting a handshake.
 
 use std::path::PathBuf;
+use std::process::Output;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 mod common;
 
-use common::e2e::{RUN_TIMEOUT, read_request, run_wing, start_fake_gateway};
+use common::e2e::{
+    RUN_TIMEOUT, read_request, request_path, send_json_with_status, start_fake_gateway,
+    wing_command,
+};
+
+const FRONTENDS: [&[&str]; 2] = [&["-p", "hi"], &["acp"]];
+const EXIT_GRACE: Duration = Duration::from_secs(3);
+const CONFIG_PATH: &str = "/tmp/wing-e2e/core/config.yaml";
+const GET_BODY: &str = r#"{"values":{},"secrets":{},"fingerprint":"fp-1",
+    "problems":[],"setup_mode":true,"config_path":"/tmp/wing-e2e/core/config.yaml"}"#;
+const GET_REQUESTS: [&str; 3] = ["/api/health", "/api/settings/status", "/api/settings/get"];
 
 #[derive(Clone, Copy)]
 enum Mode {
-    /// 降级期：`valid=false` + 一条问题。
     Unusable,
-    /// 正常：`valid=true`。
     Usable,
-    /// 健康端点声明了另一个服务。
     OtherService,
+    Setup503,
+    Status500,
+    Status503,
+}
+
+#[derive(Clone, Copy)]
+enum GetReply {
+    Success,
+    Timely,
+    Error,
+    BadJson,
+    NoHeaders,
+    PartialBody,
+    Late,
+    LateBody,
 }
 
 type Requests = Arc<Mutex<Vec<String>>>;
 
-// ============================================================
-// 假网关：最小 HTTP/1.1（不升级 WS）
-// ============================================================
-async fn handle_conn(mut stream: TcpStream, (mode, requests): (Mode, Requests)) {
-    let mut buf: Vec<u8> = Vec::new();
-    loop {
-        let Some((head, _body)) = read_request(&mut stream, &mut buf).await else {
-            return;
-        };
-        let target = head
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("");
-        let path = target.split('?').next().unwrap_or("");
-        requests.lock().unwrap().push(path.to_owned());
+#[derive(Clone)]
+struct Fixture {
+    mode: Mode,
+    get_reply: GetReply,
+    requests: Requests,
+    get_seen: mpsc::UnboundedSender<Instant>,
+}
 
-        // `/ws`：让握手失败（不升级）—— 用来验证"配置可用时确实去连了 WS"。
+async fn handle_conn(mut stream: TcpStream, fixture: Fixture) {
+    let mut buf = Vec::new();
+    while let Some((head, _body)) = read_request(&mut stream, &mut buf).await {
+        let path = request_path(&head);
+        fixture.requests.lock().unwrap().push(path.to_owned());
+
         if path == "/ws" {
             let _ = stream
                 .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
@@ -58,62 +73,145 @@ async fn handle_conn(mut stream: TcpStream, (mode, requests): (Mode, Requests)) 
             return;
         }
 
-        let body = match path {
-            "/api/health" if matches!(mode, Mode::OtherService) => {
-                r#"{"service":"fixture-service","status":"ok","version":"test","uptime":1}"#
-                    .to_string()
-            }
-            "/api/health" => {
-                r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#
-                    .to_string()
-            }
-            "/api/settings/status" => match mode {
-                Mode::Unusable => r#"{"valid":false,"setup_mode":true,"fingerprint":"fp-1",
-                     "problems":[{"path":"providers","kind":"empty_list",
-                     "message":"providers list cannot be empty","hint":null}]}"#
-                    .replace('\n', ""),
-                Mode::Usable | Mode::OtherService => {
-                    r#"{"valid":true,"setup_mode":false,"fingerprint":"fp-1","problems":[]}"#
-                        .to_string()
-                }
+        let (status, body) = match path {
+            "/api/health" if matches!(fixture.mode, Mode::OtherService) => (
+                "200 OK",
+                r#"{"service":"fixture-service","status":"ok","version":"test","uptime":1}"#,
+            ),
+            "/api/health" => (
+                "200 OK",
+                r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#,
+            ),
+            "/api/settings/status" => match fixture.mode {
+                Mode::Unusable => (
+                    "200 OK",
+                    r#"{"valid":false,"setup_mode":true,"fingerprint":"fp-1",
+                        "problems":[{"path":"providers","kind":"empty_list",
+                        "message":"providers list cannot be empty","hint":null}]}"#,
+                ),
+                Mode::Usable | Mode::OtherService => (
+                    "200 OK",
+                    r#"{"valid":true,"setup_mode":false,"fingerprint":"fp-1","problems":[]}"#,
+                ),
+                Mode::Setup503 => (
+                    "503 Service Unavailable",
+                    r#"{"error":"setup_mode","detail":"fixture setup mode"}"#,
+                ),
+                Mode::Status500 => (
+                    "500 Internal Server Error",
+                    r#"{"detail":"fixture status failure"}"#,
+                ),
+                Mode::Status503 => (
+                    "503 Service Unavailable",
+                    r#"{"detail":"fixture status failure"}"#,
+                ),
             },
-            "/api/settings/get" => r#"{"values":{},"secrets":{},"fingerprint":"fp-1",
-                 "problems":[],"setup_mode":true,"config_path":"/tmp/wing-e2e/core/config.yaml"}"#
-                .replace('\n', ""),
-            _ => "{}".to_string(),
+            "/api/settings/get" => {
+                let received = Instant::now();
+                match fixture.get_reply {
+                    GetReply::Success => ("200 OK", GET_BODY),
+                    GetReply::Timely => {
+                        sleep_until(received + Duration::from_millis(600)).await;
+                        ("200 OK", GET_BODY)
+                    }
+                    GetReply::Error => ("500 Internal Server Error", r#"{"detail":"get failure"}"#),
+                    GetReply::BadJson => ("200 OK", "invalid JSON"),
+                    GetReply::NoHeaders => {
+                        let _ = fixture.get_seen.send(received);
+                        continue;
+                    }
+                    GetReply::PartialBody | GetReply::LateBody => {
+                        let delayed = matches!(fixture.get_reply, GetReply::LateBody);
+                        let _ = fixture.get_seen.send(received);
+                        if delayed {
+                            sleep_until(received + Duration::from_millis(600)).await;
+                        }
+                        let (prefix, suffix) = GET_BODY.split_at(GET_BODY.len() - 1);
+                        let partial = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{prefix}",
+                            GET_BODY.len(),
+                        );
+                        if stream.write_all(partial.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if delayed {
+                            // Waiting for headers and waiting for the last byte share one budget.
+                            sleep_until(received + Duration::from_millis(1400)).await;
+                            let _ = stream.write_all(suffix.as_bytes()).await;
+                        }
+                        continue;
+                    }
+                    GetReply::Late => {
+                        let _ = fixture.get_seen.send(received);
+                        sleep_until(received + EXIT_GRACE).await;
+                        ("200 OK", GET_BODY)
+                    }
+                }
+            }
+            _ => ("404 Not Found", "{}"),
         };
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        if stream.write_all(response.as_bytes()).await.is_err() {
+        if send_json_with_status(&mut stream, status, body)
+            .await
+            .is_err()
+        {
             return;
         }
     }
 }
+
 struct Stub {
     home: PathBuf,
     port: u16,
     requests: Requests,
+    get_seen: mpsc::UnboundedReceiver<Instant>,
 }
 
 impl Stub {
     async fn start(mode: Mode, tag: &str) -> Self {
+        Self::with_get(mode, GetReply::Success, tag).await
+    }
+
+    async fn with_get(mode: Mode, get_reply: GetReply, tag: &str) -> Self {
         let requests = Requests::default();
-        let (home, port) = start_fake_gateway(
-            "wing-setup-e2e",
-            tag,
-            (mode, Arc::clone(&requests)),
-            handle_conn,
-        )
-        .await;
+        let (get_seen, received) = mpsc::unbounded_channel();
+        let fixture = Fixture {
+            mode,
+            get_reply,
+            requests: Arc::clone(&requests),
+            get_seen,
+        };
+        let (home, port) = start_fake_gateway("wing-setup-e2e", tag, fixture, handle_conn).await;
         Self {
             home,
             port,
             requests,
+            get_seen: received,
         }
+    }
+
+    fn isolate(&self, command: &mut Command) {
+        command
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("WING_HOME", &self.home)
+            .current_dir(&self.home);
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = wing_command(args, &self.home);
+        self.isolate(&mut command);
+        command
+    }
+
+    async fn run(&self, args: &[&str]) -> Output {
+        timeout(RUN_TIMEOUT, self.command(args).output())
+            .await
+            .expect("wing did not exit before the test timeout")
+            .unwrap()
     }
 
     fn assert_requests(&self, expected: &[&str]) {
@@ -127,48 +225,116 @@ impl Drop for Stub {
     }
 }
 
-/// stdio 的降级 = stderr 有清单与出路 + **78** + stdout 零字节。
-#[tokio::test]
-async fn stdio_exits_78_with_the_problem_list_and_an_empty_stdout() {
-    let stub = Stub::start(Mode::Unusable, "stdio-unusable").await;
-    let (code, stdout, stderr) = run_wing(&["-p", "hi"], &stub.home).await;
-
-    assert_eq!(code, 78, "EX_CONFIG：\nstderr: {stderr}");
-    assert!(
-        stdout.is_empty(),
-        "stdout 必须零字节（NDJSON 通道）：{:?}",
-        stdout
+fn assert_unusable(output: Output, problems: bool, path: Option<&str>, context: &str) {
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(78), "{context}: {stderr}");
+    assert!(output.stdout.is_empty(), "{context}: {:?}", output.stdout);
+    let problems = if problems {
+        "  · providers: providers list cannot be empty\n"
+    } else {
+        ""
+    };
+    let edit = path.map_or_else(String::new, |path| format!(" / 编辑 {path}"));
+    let expected = format!(
+        "wing: 网关配置不可用，无法启动会话。\n{problems}\
+         修复方式：运行 `wing` 打开设置面板，或 `wing config doctor`{edit}\n"
     );
-    assert!(
-        stderr.contains("网关配置不可用"),
-        "stderr 要说清为什么不能启动：{stderr}"
-    );
-    assert!(
-        stderr.contains("providers") && stderr.contains("providers list cannot be empty"),
-        "stderr 要带上后端的问题清单：{stderr}"
-    );
-    assert!(
-        stderr.contains("修复方式") && stderr.contains("/tmp/wing-e2e/core/config.yaml"),
-        "stderr 要有出路（含可编辑的路径）：{stderr}"
-    );
-    assert!(!stderr.contains("panicked"), "不该 panic：{stderr}");
-    stub.assert_requests(&["/api/health", "/api/settings/status", "/api/settings/get"]);
+    assert_eq!(stderr, expected, "{context}");
 }
 
-/// 同一条预检在 ACP 形态上的红线：stdout（JSON-RPC 通道）零字节 + 78。
 #[tokio::test]
-async fn acp_exits_78_with_an_empty_stdout() {
-    let stub = Stub::start(Mode::Unusable, "acp-unusable").await;
-    let (code, stdout, stderr) = run_wing(&["acp"], &stub.home).await;
+async fn both_frontends_report_unusable_config_after_a_timely_path_lookup() {
+    for (tag, get_reply, path) in [
+        ("path-ok", GetReply::Success, Some(CONFIG_PATH)),
+        ("path-timely", GetReply::Timely, Some(CONFIG_PATH)),
+        ("path-500", GetReply::Error, None),
+        ("path-bad-json", GetReply::BadJson, None),
+    ] {
+        for args in FRONTENDS {
+            let stub = Stub::with_get(Mode::Unusable, get_reply, tag).await;
+            assert_unusable(stub.run(args).await, true, path, &format!("{args:?} {tag}"));
+            stub.assert_requests(&GET_REQUESTS);
+        }
+    }
+}
 
-    assert_eq!(code, 78, "EX_CONFIG：\nstderr: {stderr}");
-    assert!(
-        stdout.is_empty(),
-        "ACP 的 stdout 必须零字节（JSON-RPC 通道）：{:?}",
-        stdout
-    );
-    assert!(stderr.contains("网关配置不可用"), "{stderr}");
-    stub.assert_requests(&["/api/health", "/api/settings/status", "/api/settings/get"]);
+async fn assert_slow_path_lookup_exits(args: &[&str], frontend: &str) {
+    for (case, mode, reply, problems) in [
+        ("no-headers", Mode::Unusable, GetReply::NoHeaders, true),
+        ("partial", Mode::Unusable, GetReply::PartialBody, true),
+        ("late", Mode::Unusable, GetReply::Late, true),
+        ("late-body", Mode::Unusable, GetReply::LateBody, true),
+        ("setup-mode", Mode::Setup503, GetReply::NoHeaders, false),
+    ] {
+        let tag = format!("{frontend}-{case}");
+        let mut stub = Stub::with_get(mode, reply, &tag).await;
+        let mut child = stub.command(args).spawn().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
+
+        let Ok(Some(received)) = timeout(RUN_TIMEOUT, stub.get_seen.recv()).await else {
+            child.kill().await.unwrap();
+            panic!("{tag}: did not observe settings/get within startup timeout");
+        };
+        let result = timeout_at(received + EXIT_GRACE, async {
+            tokio::try_join!(
+                child.wait(),
+                stdout.read_to_end(&mut stdout_bytes),
+                stderr.read_to_end(&mut stderr_bytes),
+            )
+        })
+        .await;
+        let Ok(result) = result else {
+            child.kill().await.unwrap();
+            panic!("{tag}: did not exit within {EXIT_GRACE:?} of settings/get");
+        };
+        let (status, _, _) = result.unwrap();
+        assert_unusable(
+            Output {
+                status,
+                stdout: stdout_bytes,
+                stderr: stderr_bytes,
+            },
+            problems,
+            None,
+            &tag,
+        );
+        stub.assert_requests(&GET_REQUESTS);
+    }
+}
+
+#[tokio::test]
+async fn stdio_exits_78_when_the_path_lookup_stalls() {
+    assert_slow_path_lookup_exits(FRONTENDS[0], "stdio").await;
+}
+
+#[tokio::test]
+async fn acp_exits_78_when_the_path_lookup_stalls() {
+    assert_slow_path_lookup_exits(FRONTENDS[1], "acp").await;
+}
+
+#[tokio::test]
+async fn status_errors_stop_both_frontends_without_a_path_lookup() {
+    for (mode, status) in [(Mode::Status500, 500), (Mode::Status503, 503)] {
+        for args in FRONTENDS {
+            let stub = Stub::start(mode, "status-error").await;
+            let output = stub.run(args).await;
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(output.stdout.is_empty(), "{args:?}: {:?}", output.stdout);
+            assert!(
+                stderr.starts_with(&format!(
+                    "wing error: gateway rejected the config preflight ({status}"
+                )),
+                "{args:?}: {stderr}"
+            );
+            assert!(stderr.contains("fixture status failure"), "{stderr}");
+            assert!(!stderr.contains("网关配置不可用"), "{stderr}");
+            stub.assert_requests(&["/api/health", "/api/settings/status"]);
+        }
+    }
 }
 
 #[tokio::test]
@@ -178,16 +344,18 @@ async fn invalid_api_key_stops_both_frontends_after_health() {
     std::fs::create_dir(&tui_dir).unwrap();
     std::fs::write(tui_dir.join("config.yaml"), "api_key: \"fixture\\nkey\"\n").unwrap();
 
-    for (index, (args, message)) in [
-        (&["-p", "hi"][..], "Failed to create HTTP client"),
-        (&["acp"][..], "failed to create HTTP client"),
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, (args, message)) in FRONTENDS
+        .into_iter()
+        .zip([
+            "Failed to create HTTP client",
+            "failed to create HTTP client",
+        ])
+        .enumerate()
     {
-        let (code, stdout, stderr) = run_wing(args, &stub.home).await;
-        assert_eq!(code, 1, "{args:?}: {stderr}");
-        assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+        let output = stub.run(args).await;
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{args:?}: {:?}", output.stdout);
         assert!(
             stderr.starts_with(&format!(
                 "wing error: {message}: invalid API key for HTTP header:"
@@ -201,10 +369,11 @@ async fn invalid_api_key_stops_both_frontends_after_health() {
 #[tokio::test]
 async fn default_tui_reports_the_gateway_start_failure() {
     let stub = Stub::start(Mode::OtherService, "default-tui-other-service").await;
-    let (code, stdout, stderr) = run_wing(&[], &stub.home).await;
+    let output = stub.run(&[]).await;
+    let stderr = String::from_utf8(output.stderr).unwrap();
 
-    assert_eq!(code, 1, "{stderr}");
-    assert!(stdout.is_empty(), "{stdout:?}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
     assert!(
         stderr.starts_with(&format!(
             "wing error: Port {} is already in use by another process (not wing-gateway)",
@@ -227,16 +396,16 @@ async fn public_stdio_gateway_entry_discovers_running_gateway() {
 
     // Re-exec this test so the library reads an isolated WING_HOME.
     let stub = Stub::start(Mode::Usable, "stdio-public-entry").await;
-    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    stub.isolate(&mut command);
     command
         .args([
             "--exact",
             "public_stdio_gateway_entry_discovers_running_gateway",
         ])
-        .env("WING_HOME", &stub.home)
         .env(PORT_ENV, stub.port.to_string())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(RUN_TIMEOUT, command.output())
+    let output = timeout(RUN_TIMEOUT, command.output())
         .await
         .expect("public gateway entry timed out")
         .unwrap();
@@ -249,23 +418,16 @@ async fn public_stdio_gateway_entry_discovers_running_gateway() {
     stub.assert_requests(&["/api/health"]);
 }
 
-/// 反向：配置可用时**不**走降级路径 —— 预检不许拦下一个能用的网关。
-///
-/// 假网关没有 WS，所以进程会在 WS 握手上失败（非 78、非 setup 报告）——
-/// 这恰好证明它确实进了今天的启动链。
 #[tokio::test]
 async fn usable_config_goes_down_the_normal_startup_chain() {
-    let stub = Stub::start(Mode::Usable, "stdio-usable").await;
-    let (code, _stdout, stderr) = run_wing(&["-p", "hi"], &stub.home).await;
-
-    assert_ne!(code, 78, "配置可用时不该按 EX_CONFIG 退出：\n{stderr}");
-    assert!(
-        !stderr.contains("网关配置不可用"),
-        "配置可用时不该出现降级报告：{stderr}"
-    );
-    assert!(
-        stderr.contains("ws://"),
-        "应当真的去连 WS（今天的启动链）：{stderr}"
-    );
-    stub.assert_requests(&["/api/health", "/api/settings/status", "/ws"]);
+    for args in FRONTENDS {
+        let stub = Stub::start(Mode::Usable, "usable").await;
+        let output = stub.run(args).await;
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{args:?}: {:?}", output.stdout);
+        assert!(!stderr.contains("网关配置不可用"), "{args:?}: {stderr}");
+        assert!(stderr.contains("ws://"), "{args:?}: {stderr}");
+        stub.assert_requests(&["/api/health", "/api/settings/status", "/ws"]);
+    }
 }
