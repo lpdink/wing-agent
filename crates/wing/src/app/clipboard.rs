@@ -3,8 +3,8 @@
 //!
 //! 文本与 bracketed paste 走**同一个**入口（[`App::handle_paste`]），语义逐点等价；
 //! 图片走一条**单并发流水线**：占位符 chip 先落地（粘贴那一刻）→ 字节到齐 → 后台压缩
-//! → 原地翻成正式 chip（见 `ui/input_area/image.rs`）。失败一律降级为 toast + 原地
-//! 的 `✗`，绝不动用户已有内容。
+//! → 原地翻成正式 chip（见 `ui/input_area/image.rs`）。仍有占位符的图片压缩失败时
+//! 显示 toast，并原地标记 `✗`。
 //!
 //! **占位符是这条流水线的锚**。字节要经终端传、压缩要在后台跑，两者加起来可以是一秒
 //! 级；在图片「已经贴上去了」这件事上，用户的体感只有占位符给得了。所以：
@@ -206,7 +206,11 @@ impl App {
     /// 队列里因此只剩还没轮到的那些。「在飞」标记是这里唯一的并发门——它同时保证了
     /// **插入序 = 粘贴序**。
     fn pump_clipboard_images(&mut self) {
-        if self.clipboard_compress_in_flight || self.pending_clipboard_images.is_empty() {
+        if self.clipboard_compress_in_flight {
+            return;
+        }
+        self.prune_stale_pending_images();
+        if self.pending_clipboard_images.is_empty() {
             return;
         }
         let image = self.pending_clipboard_images.remove(0);
@@ -253,14 +257,16 @@ impl App {
                 }
             },
             Err(reason) => {
-                tracing::warn!(reason = %reason, "pasted image could not be compressed");
                 if let Some(shift) = self.input.fail_image(target) {
                     self.selection.shift_composer_selection(shift);
+                    tracing::warn!(reason = %reason, "pasted image could not be compressed");
+                    self.show_toast(Toast::warning(
+                        format!("Image dropped: {reason}"),
+                        Duration::from_secs(5),
+                    ));
+                } else {
+                    tracing::debug!(chip = target.number, reason = %reason, "compression failed for a removed image");
                 }
-                self.show_toast(Toast::warning(
-                    format!("Image dropped: {reason}"),
-                    Duration::from_secs(5),
-                ));
             }
         }
         self.pump_clipboard_images();
@@ -292,12 +298,18 @@ impl App {
         &self.pending_clipboard_images
     }
 
+    fn prune_stale_pending_images(&mut self) {
+        self.pending_clipboard_images
+            .retain(|image| self.input.image_target_is_live(image.target));
+    }
+
     /// 把队列收进上限（FIFO 丢最旧的，见 [`MAX_PENDING_IMAGES`]）。
     ///
     /// 丢弃要出声（与协议机队列满同一条红线）：静默丢图是「粘了没反应」的最坏形态，
     /// 所以这里和别的失败一样走 warning toast —— 被丢的那张图的占位符同时翻成 `✗`
     /// （它已经在用户眼前，不能凭空消失）。
     fn trim_pending_images(&mut self) {
+        self.prune_stale_pending_images();
         let mut total: usize = self
             .pending_clipboard_images
             .iter()
@@ -331,3 +343,6 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
