@@ -56,7 +56,7 @@ pub enum TermEvent {
     Mouse(crossterm::event::MouseEvent),
     Paste(String),
     /// OSC 5522 通道的一条事件（读的生命周期 / 丢弃）——见 [`clipboard_protocol`]。
-    /// 文本与 bracketed paste 走同一个入口（`App::handle_paste`）。
+    /// 设置面板打开时会拦截异步文本回执。
     Clipboard(ClipboardEvent),
     Resize(u16, u16),
     Focus(bool),

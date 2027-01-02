@@ -397,8 +397,7 @@ fn settings_owns_the_app_reserved_keys_and_ctrl_o() {
     }
     // Ctrl+C 永远归应用（双击退出）。
     assert_eq!(app.route_key(&ctrl(KeyCode::Char('c'))), KeyRoute::Quit);
-    // Ctrl+V（粘贴手势，同样是应用保留键）也不例外：面板开着时它不出声 ——
-    // 文本粘贴本就不进面板（`handle_paste` 的第一道挡板），与 bracketed paste 同款。
+    // Ctrl+V 仍由设置面板消费，终端直接交付的 Paste 事件有独立路由。
     assert_eq!(app.route_key(&ctrl(KeyCode::Char('v'))), KeyRoute::Settings);
 }
 
@@ -454,18 +453,18 @@ fn the_open_panel_blocks_the_composer_pointer_and_typing() {
 #[test]
 fn paste_while_the_panel_is_open_does_not_reach_the_draft() {
     let mut app = app_with_settings_panel();
-    app.handle_paste("hello");
+    app.handle_terminal_paste("hello");
     assert_eq!(app.input.text(), "", "面板开着时粘贴不进草稿");
     app.close_settings_panel(false);
-    app.handle_paste("hello");
+    app.handle_terminal_paste("hello");
     assert_eq!(app.input.text(), "hello");
 }
 
-/// 设置面板开着时，粘贴**先**被面板丢掉 —— 哪怕队列里正躺着一条
-/// ask（面板开着时到达的 ask 入队但不弹）。顺序反过来的话，`Ctrl+V` 会写进
-/// 那条**看不见**的 ask 内联编辑器里。
 #[test]
-fn paste_is_dropped_before_it_can_reach_a_queued_ask() {
+fn terminal_paste_stays_in_settings_and_late_clipboard_text_is_dropped() {
+    use crate::tui::{ClipboardEvent, ClipboardPayload};
+    use crate::util::clipboard_paste::PasteOutcome;
+
     let mut app = app_with_settings_panel();
     app.handle_event(sync_event(
         vec![],
@@ -494,17 +493,31 @@ fn paste_is_dropped_before_it_can_reach_a_queued_ask() {
         panel.states[0].editing = true;
     }
 
-    app.handle_paste("leaked");
-    assert_eq!(
-        app.ask_panels.front().expect("队列前端").states[0].draft,
-        "",
-        "面板开着时粘贴不落到看不见的 ask 编辑器"
-    );
-    assert_eq!(app.input.text(), "", "也不落到 composer");
+    app.input.set_text("original draft");
+    app.drain_intents();
+    for editing in [false, true] {
+        if editing {
+            goto(&mut app, "port");
+            press(&mut app, KeyCode::Enter);
+        }
+        app.handle_terminal_paste("123");
+        app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
+            "osc".into(),
+        )));
+        app.on_clipboard_paste(Ok(PasteOutcome::Text("local".into())));
+        assert_eq!(
+            panel(&app).edit_state().map(|edit| edit.visible_buffer()),
+            editing.then(|| "32523123".into()),
+        );
+        assert_eq!(panel(&app).dirty_count(), 0);
+        assert_eq!(app.ask_panels.front().unwrap().states[0].draft, "");
+        assert_eq!(app.input.text(), "original draft");
+        let intents = app.drain_intents();
+        assert!(intents.is_empty(), "paste emitted intents: {intents:?}");
+    }
 
-    // 关面板后同一条 ask 照旧吃粘贴（挡板只属于面板）。
     app.close_settings_panel(false);
-    app.handle_paste("ok");
+    app.handle_terminal_paste("ok");
     assert_eq!(
         app.ask_panels.front().expect("队列前端").states[0].draft,
         "ok",
@@ -988,11 +1001,77 @@ fn gateway_problems_switch_the_panel_to_the_problems_view() {
     let (info, text) = last_cell_text(&app);
     assert!(!info, "失败 = warning rail");
     assert!(
-        text.contains("✗ Gateway     2 个问题，未保存（已切到问题清单）"),
+        text.contains("✗ Gateway     2 个问题，未保存（见问题清单）"),
         "{text}"
     );
     assert_eq!(panel(&app).view(), View::Problems, "面板自动切到问题清单");
     assert_eq!(panel(&app).problems().len(), 2);
+}
+
+#[test]
+fn a_failed_save_keeps_the_current_paste_editor_visible() {
+    let mut app = app_with_settings_panel();
+    goto(&mut app, "port");
+    press(&mut app, KeyCode::Enter);
+    press_event(&mut app, ctrl(KeyCode::Char('u')));
+    type_text(&mut app, "9999");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('s'));
+    let gateway = app
+        .drain_intents()
+        .into_iter()
+        .find_map(|intent| match intent {
+            AppIntent::SaveSettings { gateway, .. } => Some(gateway),
+            _ => None,
+        })
+        .expect("the first save was sent");
+    app.settings_save = Some(crate::app::settings::PendingSettingsSave {
+        interface: InterfaceSaveReport::Skipped,
+        document: *gateway,
+    });
+
+    goto(&mut app, "name");
+    press(&mut app, KeyCode::Enter);
+    press_event(&mut app, ctrl(KeyCode::Char('u')));
+    app.handle_terminal_paste("aZ");
+    press(&mut app, KeyCode::Left);
+    app.settle_gateway_save(GatewaySaveReport::Saved(settings_response(
+        false,
+        "fp-1",
+        vec![SettingProblem {
+            path: Some("gateway.port".into()),
+            kind: "invalid_value".into(),
+            message: "端口越界".into(),
+            hint: None,
+        }],
+    )));
+
+    assert_eq!(panel(&app).view(), View::Tree);
+    assert_eq!(panel(&app).problems().len(), 1);
+    assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Warning));
+    app.handle_terminal_paste("wrong\ns");
+    let edit = panel(&app).edit_state().unwrap();
+    assert_eq!((edit.visible_buffer().as_str(), edit.cursor()), ("aZ", 1));
+    let mut terminal = test_terminal(120, 32);
+    draw(&mut app, &mut terminal);
+    let screen = frame_text(terminal.backend().buffer()).replace(' ', "");
+    assert!(screen.contains("只能粘贴单行文本"), "{screen}");
+
+    app.handle_terminal_paste("甲s");
+    assert_eq!(panel(&app).edit_state().unwrap().error(), None);
+    assert_eq!(panel(&app).dirty_count(), 1);
+    assert!(app.drain_intents().is_empty());
+    press(&mut app, KeyCode::Enter);
+    assert!(panel(&app).edit_state().is_none());
+    assert_eq!(panel(&app).dirty_count(), 2);
+    assert!(app.drain_intents().is_empty());
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(panel(&app).view(), View::Problems);
+    press(&mut app, KeyCode::Char('s'));
+    assert!(app.drain_intents().iter().any(|intent| matches!(intent,
+        AppIntent::SaveSettings { gateway, .. }
+            if gateway["providers"][0]["name"] == "a甲sZ"
+    )));
 }
 
 #[test]

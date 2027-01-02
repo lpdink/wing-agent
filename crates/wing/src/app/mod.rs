@@ -1513,7 +1513,7 @@ pub async fn run_app(
                         }
                     }
                     TermEvent::Paste(text) => {
-                        app.handle_paste(&text);
+                        app.handle_terminal_paste(&text);
                         app.input_dirty = true;
                     }
                     TermEvent::Clipboard(event) => {

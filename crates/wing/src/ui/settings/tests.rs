@@ -402,7 +402,7 @@ fn red_line_secret_edit_never_paints_plaintext() {
     fx::open_editor(&mut panel, "api_key");
     let state = panel.edit_state().expect("编辑器开着");
     assert!(state.is_secret(), "这是密文编辑器");
-    fx::type_text(&mut panel, "sk-typed-secret-0000");
+    panel.handle_terminal_paste("sk-paste-secret-0000");
     assert_eq!(
         panel.edit_state().map(|state| state.buffer_len()),
         Some(20),
@@ -416,7 +416,7 @@ fn red_line_secret_edit_never_paints_plaintext() {
     );
     assert!(!text.contains("sk-super"), "屏幕里出现了明文前缀：\n{text}");
     assert!(
-        !text.contains("typed-secret"),
+        !text.contains("paste-secret"),
         "屏幕里出现了正在输入的明文：\n{text}"
     );
     assert!(!text.contains("0000"), "屏幕里出现了输入的后缀：\n{text}");

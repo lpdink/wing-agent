@@ -1,6 +1,6 @@
 //! 内联编辑器：单行缓冲 + 本地校验（**模态**）。
 //!
-//! 编辑器激活时只有字符 / `Backspace` / `Delete` / `←` `→` / `Home` `End` / `Ctrl+U` /
+//! 编辑器激活时接收单行粘贴，支持字符 / `Backspace` / `Delete` / `←` `→` / `Home` `End` / `Ctrl+U` /
 //! `Enter` / `Esc` 有效，`↑`/`↓`/`Tab` 与其余一切**忽略** —— 值有类型与约束，不允许
 //! 「半截编辑」这种中间态。
 //!
@@ -73,7 +73,7 @@ pub(crate) enum EditEvent {
 }
 
 /// 内联编辑器状态。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EditState {
     root: Root,
     path: String,
@@ -86,6 +86,18 @@ pub struct EditState {
     constraints: Constraints,
     /// 打开编辑器时缓冲所代表的值（校验通过才有）——「无操作」判据。
     initial_value: Option<Value>,
+}
+
+impl std::fmt::Debug for EditState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EditState")
+            .field("root", &self.root)
+            .field("path", &self.path)
+            .field("kind", &self.kind)
+            .field("cursor", &self.cursor)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EditState {
@@ -215,7 +227,24 @@ impl EditState {
         EditEvent::None
     }
 
-    /// 记录一次提交失败的本地原因（渲染层画在行下方）。
+    pub(crate) fn insert_paste(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            self.set_error("只能粘贴单行文本（不能包含控制字符）".into());
+            return;
+        }
+        let byte = text_edit::char_to_byte(&self.buffer, self.cursor);
+        self.buffer.insert_str(byte, text);
+        self.cursor += text.chars().count();
+        self.error = None;
+    }
+
+    /// 记录编辑错误（渲染层画在行下方）。
     pub(crate) fn set_error(&mut self, message: String) {
         self.error = Some(message);
     }
@@ -753,14 +782,43 @@ mod tests {
     }
 
     #[test]
+    fn paste_preserves_whitespace_and_uses_character_indices() {
+        let mut edit = editor(ScalarKind::Str, "甲乙");
+        edit.handle_key(key(KeyCode::Left));
+        edit.set_error("previous error".into());
+        edit.insert_paste("");
+        assert_eq!((edit.visible_buffer().as_str(), edit.cursor()), ("甲乙", 1));
+        assert_eq!(edit.error(), Some("previous error"));
+
+        edit.insert_paste(" e\u{301} /qs ");
+        assert_eq!(edit.error(), None);
+        assert_eq!(edit.cursor(), 9);
+        edit.handle_key(ch('中'));
+        assert_eq!(edit.validate().unwrap(), "甲 e\u{301} /qs 中乙");
+    }
+
+    #[test]
+    fn paste_rejects_the_entire_chunk_on_line_breaks_and_controls() {
+        let mut edit = editor(ScalarKind::Str, "甲乙");
+        edit.handle_key(key(KeyCode::Left));
+        for separator in ['\r', '\n', '\t', '\u{1b}', '\u{85}', '\u{2028}', '\u{2029}'] {
+            edit.insert_paste(&format!("before{separator}after"));
+            assert_eq!(edit.error(), Some("只能粘贴单行文本（不能包含控制字符）"));
+            assert_eq!((edit.visible_buffer().as_str(), edit.cursor()), ("甲乙", 1));
+        }
+        edit.insert_paste("有效");
+        assert_eq!(edit.error(), None);
+        assert_eq!(edit.visible_buffer(), "甲有效乙");
+    }
+
+    #[test]
     fn secret_buffer_is_masked_and_never_rendered_plain() {
         let mut e = editor(ScalarKind::Secret, "should-be-ignored");
         assert_eq!(e.buffer_len(), 0, "密文初值恒为空");
         assert_eq!(e.visible_buffer(), "");
-        for c in ['s', 'k', '1'] {
-            e.handle_key(ch(c));
-        }
+        e.insert_paste("sk1");
         assert_eq!(e.visible_buffer(), "•••");
+        assert!(!format!("{e:?}").contains("sk1"));
         assert_eq!(e.buffer_len(), 3);
         assert!(e.is_secret());
         // 原始缓冲只在模块内可见（类型系统保证没有公开出口）。

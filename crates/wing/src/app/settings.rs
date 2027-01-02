@@ -390,7 +390,6 @@ impl App {
         match &gateway {
             GatewaySaveReport::Saved(response) => {
                 if let Some(panel) = self.settings_panel.as_mut() {
-                    // `ok=false` 时面板自己会切到问题清单视图（apply_save）。
                     panel.apply_save(SaveOutcome {
                         gateway: Some(response.clone()),
                         interface_ok: None,
@@ -542,7 +541,7 @@ fn gateway_line(report: &GatewaySaveReport) -> Option<String> {
             gateway_success_summary(response)
         )),
         GatewaySaveReport::Saved(response) => Some(format!(
-            "  ✗ {:<12}{} 个问题，未保存（已切到问题清单）",
+            "  ✗ {:<12}{} 个问题，未保存（见问题清单）",
             "Gateway",
             response.problems.len()
         )),

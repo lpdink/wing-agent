@@ -1,7 +1,7 @@
 //! App 侧的粘贴通道边界：两条读取通道（OSC 5522 的 `TermEvent::Clipboard`，本地
 //! 读取的 `FetchPayload::ClipboardPaste`）在这里汇进同一个落点。
 //!
-//! 文本与 bracketed paste 走**同一个**入口（[`App::handle_paste`]），语义逐点等价；
+//! 异步文本走 [`App::handle_paste`]，设置面板打开时由该入口拦截；
 //! 图片走一条**单并发流水线**：占位符 chip 先落地（粘贴那一刻）→ 字节到齐 → 后台压缩
 //! → 原地翻成正式 chip（见 `ui/input_area/image.rs`）。失败一律降级为 toast + 原地
 //! 的 `✗`，绝不动用户已有内容。
@@ -83,8 +83,8 @@ impl App {
         }
     }
 
-    /// 本地剪贴板读取（L1，`Ctrl+V` / `super+v`）的回执落点：文本 → 与 bracketed
-    /// paste 同一个入口（模态挡板自动继承）；图片 → 同一条单并发流水线；空 / 失败 →
+    /// 本地剪贴板读取（L1，`Ctrl+V` / `super+v`）的回执落点：文本 → 模态分派；
+    /// 图片 → 同一条单并发流水线；空 / 失败 →
     /// 定向 toast（与 OSC 5522 通道同一条「不静默」红线）。
     pub(crate) fn on_clipboard_paste(&mut self, result: Result<PasteOutcome, PasteFailure>) {
         match result {
