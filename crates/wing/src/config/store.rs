@@ -885,6 +885,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_zero_input_line_limits_fall_back_in_both_config_readers() {
+        use std::io::Read as _;
+
+        let dir = TestDir::new("input-line-limit");
+        let fallback = LayoutConfig::default().max_input_lines;
+        let cases = [
+            (None, fallback),
+            (Some(0), fallback),
+            (Some(1), 1),
+            (Some(10), 10),
+            (Some(33), 33),
+        ];
+        for (limit, expected) in cases {
+            let file = dir.path(&format!("config-{limit:?}.yaml"));
+            let mut yaml = String::from("colors:\n  preset: light\nlayout:\n  max_popup_rows: 4\n");
+            if let Some(limit) = limit {
+                yaml.push_str(&format!("  max_input_lines: {limit}\n"));
+            }
+            fs::write(&file, &yaml).unwrap();
+            let doc = parse_document(&yaml, &file).unwrap();
+            let (mut log, writer) = std::io::pipe().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.try_clone().unwrap())
+                .finish();
+            let configs = tracing::subscriber::with_default(subscriber, || {
+                [AppConfig::load_from_path(&file), appconfig_from_doc(&doc)]
+            });
+            for config in configs {
+                assert_eq!(config.layout.max_input_lines, expected, "{limit:?}");
+                assert_eq!(config.layout.max_popup_rows, 4);
+                assert_eq!(config.colors.preset, ColorPreset::Light);
+            }
+            assert_eq!(fs::read(&file).unwrap(), yaml.as_bytes());
+            assert_eq!(
+                doc.pointer("/layout/max_input_lines"),
+                limit.map(|value| json!(value)).as_ref()
+            );
+
+            let mut output = String::new();
+            log.read_to_string(&mut output).unwrap();
+            if limit == Some(0) {
+                assert_eq!(
+                    output
+                        .matches("layout.max_input_lines must be at least 1")
+                        .count(),
+                    2
+                );
+                assert_eq!(output.matches(&format!("fallback={fallback}")).count(), 2);
+                assert!(output.contains(&format!("{file:?}")), "{output}");
+            } else {
+                assert!(output.is_empty(), "{limit:?}: {output}");
+            }
+        }
+    }
+
     /// 共享解析的语义：大小写不敏感 enum、非法值 warn + 回落、`resolve()` 折进载体字段。
     #[test]
     fn appconfig_from_doc_applies_the_documented_fallbacks() {

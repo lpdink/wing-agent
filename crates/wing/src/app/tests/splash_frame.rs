@@ -8,14 +8,19 @@
 //! 取样（真 App → 真 `App::draw` → 真 `Buffer`）。所以这里钉的既是真机，也是那个
 //! 创作期工具给你看的那一张 —— 工具漂了，断言跟着红。
 
+use super::support::{draw, key, test_app, test_terminal};
 use crate::app::preview;
 use crate::app::preview::Spec;
 use crate::config::AppConfig;
 use crate::config::Appearance;
 use crate::config::ColorPreset;
+use crate::config::store::appconfig_from_doc;
+use crate::ui::input_area::InputArea;
 use crate::ui::shimmer::to_rgb;
 use crate::ui::welcome::sprite;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Color;
+use serde_json::json;
 
 /// 一帧（固定配置：不读 `$WING_HOME`，明暗由 `preset` 定）。
 fn frame(preset: ColorPreset, width: u16, height: u16) -> preview::Frame {
@@ -103,6 +108,85 @@ fn card(rows: &[String]) -> (usize, usize, usize, usize) {
 }
 
 const SESSION_ID: &str = "20261005-213012-ab12cd34";
+
+#[test]
+fn zero_input_line_limit_renders_the_same_first_frame_as_an_omitted_limit() {
+    let zero = appconfig_from_doc(&json!({"layout": {"max_input_lines": 0}}));
+    let omitted = appconfig_from_doc(&json!({}));
+    for (width, height) in [(80, 24), (120, 40)] {
+        for draft in [None, Some("P9_SYNTH")] {
+            let spec = Spec {
+                width,
+                height,
+                draft: draft.map(str::to_owned),
+                ..Spec::default()
+            };
+            let zero_rows = preview::sample_with(zero.clone(), &spec).rows();
+            let omitted_rows = preview::sample_with(omitted.clone(), &spec).rows();
+            assert_eq!(zero_rows, omitted_rows, "{width}x{height}, {draft:?}");
+            let (top, bottom, _, _) = card(&zero_rows);
+            if let Some(draft) = draft {
+                assert!(
+                    zero_rows[top + 1..bottom]
+                        .iter()
+                        .any(|row| row.contains(draft))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_preview_recovers_multiline_editing_and_honors_a_limit_of_one() {
+    for (limit, expected) in [(0, "a\nb"), (1, "ab")] {
+        let mut app = test_app();
+        let mut terminal = test_terminal(80, 24);
+        app.input.set_text("a");
+        app.apply_settings_preview(&json!({"layout": {"max_input_lines": limit}}));
+        draw(&mut app, &mut terminal);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.handle_key(key(KeyCode::Char('b')));
+        draw(&mut app, &mut terminal);
+
+        assert_eq!(app.input.text(), expected, "limit={limit}");
+        let (x, y) = app.input.text_origin();
+        let chrome = app.input.chrome();
+        let buffer = terminal.backend().buffer();
+        let visible: Vec<String> = (y..y + chrome.text_rows)
+            .map(|y| {
+                (x..x + chrome.text_width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            visible,
+            expected.lines().collect::<Vec<_>>(),
+            "limit={limit}"
+        );
+    }
+}
+
+#[test]
+fn parsed_input_line_limits_are_safe_at_all_card_widths() {
+    for limit in [0, 1, 10, 33] {
+        let config = appconfig_from_doc(&json!({"layout": {"max_input_lines": limit}}));
+        for width in [0, 1, 11, 12, 22, 78, 118] {
+            for draft in ["", "a\nb\nc"] {
+                let mut input =
+                    InputArea::with_max_lines(String::new(), config.layout.max_input_lines);
+                input.set_text(draft);
+                assert!(
+                    input.height(width) > 0,
+                    "limit={limit}, width={width}, draft={draft:?}"
+                );
+            }
+        }
+    }
+}
 
 /// 身份行里能放下的 commit 前缀（长 SHA 构建时整串放不进块宽，断言只看前 7 位）。
 fn short_commit() -> String {

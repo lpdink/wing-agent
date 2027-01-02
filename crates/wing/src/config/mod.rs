@@ -469,6 +469,15 @@ impl AppConfig {
     fn from_doc_at(doc: &serde_json::Value, path: Option<&Path>) -> Option<Self> {
         match serde_json::from_value::<Self>(doc.clone()) {
             Ok(mut cfg) => {
+                if cfg.layout.max_input_lines == 0 {
+                    let fallback = LayoutConfig::default().max_input_lines;
+                    tracing::warn!(
+                        ?path,
+                        fallback,
+                        "layout.max_input_lines must be at least 1, using the default"
+                    );
+                    cfg.layout.max_input_lines = fallback;
+                }
                 cfg.resolve();
                 Some(cfg)
             }
