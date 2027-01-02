@@ -112,31 +112,38 @@ fn text_payload_lands_in_the_composer() {
     assert_eq!(app.input.text(), "hello 图片");
 }
 
-#[test]
-fn text_paste_sources_preserve_line_breaks_through_submit() {
-    use crate::app::intent::{FetchPayload, FetchResult};
+#[derive(Debug)]
+enum TextPasteSource {
+    Terminal,
+    Osc,
+    Local,
+}
 
-    #[derive(Debug)]
-    enum Source {
-        Terminal,
-        Osc,
-        Local,
-    }
+impl TextPasteSource {
+    const ALL: [Self; 3] = [Self::Terminal, Self::Osc, Self::Local];
 
-    let raw = "a\rb\r\nc\nd";
-    for source in [Source::Terminal, Source::Osc, Source::Local] {
-        let mut app = app_with_draft("前后");
-        app.input.move_left();
-        match source {
-            Source::Terminal => app.handle_paste(raw),
-            Source::Osc => app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
-                raw.into(),
+    fn paste(&self, app: &mut App, text: &str) {
+        use crate::app::intent::{FetchPayload, FetchResult};
+
+        match self {
+            Self::Terminal => app.handle_paste(text),
+            Self::Osc => app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
+                text.into(),
             ))),
-            Source::Local => app.handle_fetch_result(FetchResult {
+            Self::Local => app.handle_fetch_result(FetchResult {
                 session_id: "test-session".into(),
-                payload: FetchPayload::ClipboardPaste(Ok(PasteOutcome::Text(raw.into()))),
+                payload: FetchPayload::ClipboardPaste(Ok(PasteOutcome::Text(text.into()))),
             }),
         }
+    }
+}
+
+#[test]
+fn text_paste_sources_preserve_line_breaks_through_submit() {
+    for source in TextPasteSource::ALL {
+        let mut app = app_with_draft("前后");
+        app.input.move_left();
+        source.paste(&mut app, "a\rb\r\nc\nd");
         assert_eq!(
             app.input.text(),
             "前[Pasted text #1 +3 lines]后",
@@ -155,6 +162,119 @@ fn text_paste_sources_preserve_line_breaks_through_submit() {
         };
         assert_eq!(content, "前a\nb\nc\nd后", "{source:?}");
         assert!(images.is_empty(), "{source:?}");
+    }
+}
+
+fn app_with_paste_asks(replayed: bool) -> App {
+    use crate::protocol::WingEvent;
+
+    let mut app = test_app();
+    app.clear_welcome();
+    let events: Vec<_> = ["ask-paste", "ask-next"]
+        .into_iter()
+        .map(|id| {
+            serde_json::json!({
+                "type": "ask", "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
+                "tool_call_id": id, "questions": [{"id": "q", "header": "H", "question": "Details?"}],
+            })
+        })
+        .collect();
+    if replayed {
+        app.handle_event(sync_event(vec![], None, vec![], events, None));
+    } else {
+        for event in events {
+            app.handle_event(serde_json::from_value::<WingEvent>(event).expect("live ask"));
+        }
+    }
+    app.input.set_text("composer draft");
+    assert_eq!(app.ask_panels.len(), 2);
+    app
+}
+
+#[test]
+fn ask_text_paste_sources_preserve_first_frame_cursor_and_reply() {
+    use crossterm::event::KeyCode;
+
+    let raw = format!("{}TAIL  ", "汉e\u{301}\r\n😀\nZ\r".repeat(128));
+    let normalized = "汉e\u{301}  😀 Z ".repeat(128);
+    let take_replies = |app: &mut App| -> Vec<_> {
+        app.drain_intents()
+            .into_iter()
+            .filter(|intent| matches!(intent, AppIntent::SendMessage { .. }))
+            .collect()
+    };
+    for replayed in [false, true] {
+        for source in TextPasteSource::ALL {
+            let case = format!("{source:?}, replayed={replayed}");
+            let mut app = app_with_paste_asks(replayed);
+            for code in [KeyCode::Char('左'), KeyCode::Char('右'), KeyCode::Left] {
+                app.handle_key(key(code));
+            }
+            let mut terminal = test_terminal(120, 40);
+            draw(&mut app, &mut terminal);
+            let old_cursor = reversed_cells(&terminal)
+                .into_iter()
+                .find(|&pos| terminal.backend().buffer()[pos].symbol() == "右")
+                .expect("cursor on the original suffix");
+            source.paste(&mut app, &raw);
+            draw(&mut app, &mut terminal);
+            let buffer = terminal.backend().buffer();
+            let frame = frame_text(buffer);
+            assert!(
+                frame
+                    .lines()
+                    .any(|line| line.contains("Type Something:") && line.contains("Z TAIL  ")),
+                "{case}:\n{frame}"
+            );
+            // A wide glyph can cover the previous cursor without clearing its backend cell.
+            assert!(
+                reversed_cells(&terminal)
+                    .into_iter()
+                    .any(|pos| pos != old_cursor && buffer[pos].symbol() == "右"),
+                "{case}:\n{frame}"
+            );
+            assert_eq!(app.input.text(), "composer draft", "{case}");
+            let panel = app.ask_panels.front().expect("active ask");
+            assert!(panel.editing(), "{case}");
+            assert_eq!(
+                panel.states[0].draft,
+                format!("左{normalized}TAIL  右"),
+                "{case}"
+            );
+            assert_eq!(
+                panel.states[0].edit_cursor,
+                1 + raw.chars().count(),
+                "{case}"
+            );
+            assert!(take_replies(&mut app).is_empty(), "{case}");
+
+            for code in [KeyCode::Left, KeyCode::Char('!'), KeyCode::Enter] {
+                app.handle_key(key(code));
+            }
+            assert!(app.ask_panels[0].on_confirm_page(), "{case}");
+            assert!(take_replies(&mut app).is_empty(), "{case}");
+            app.handle_key(key(KeyCode::Enter));
+            let sent = take_replies(&mut app);
+            let [
+                AppIntent::SendMessage {
+                    content,
+                    tool_call_id,
+                    images,
+                    ..
+                },
+            ] = sent.as_slice()
+            else {
+                panic!("{case}: expected one reply, got {sent:?}");
+            };
+            assert_eq!(content, &format!("H: 左{normalized}TAIL ! 右"), "{case}");
+            assert_eq!(tool_call_id.as_deref(), Some("ask-paste"), "{case}");
+            assert!(images.is_empty(), "{case}");
+            assert_eq!(app.input.text(), "composer draft", "{case}");
+            assert_eq!(app.ask_panels.len(), 1, "{case}");
+            let next = &app.ask_panels[0];
+            assert_eq!(next.tool_call_id, "ask-next", "{case}");
+            assert!(!next.editing() && next.states[0].draft.is_empty(), "{case}");
+        }
     }
 }
 
