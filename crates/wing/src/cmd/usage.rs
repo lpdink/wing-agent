@@ -770,8 +770,9 @@ fn format_detail(
     }
 
     let columns = detail_columns(dim);
-    // 行序（`--tree` 时是血缘树序）+ 每行的渲染前缀，只算一次。
-    let order = ordered_rows(report, plan.tree);
+    // 用量协议只为会话桶提供 parent_session_id，其他维度沿用响应行序。
+    let render_lineage = plan.tree && dim == Dim::Session;
+    let order = ordered_rows(report, render_lineage);
     let mut rows: Vec<Vec<PlainCell>> = Vec::with_capacity(order.len() + 1);
     for (index, prefix) in &order {
         let row = &report.rows[*index];
@@ -1909,6 +1910,38 @@ mod tests {
             &out(),
         );
         assert!(!flat.contains("├─"), "{flat}");
+    }
+
+    #[test]
+    fn tree_scope_keeps_tool_rows_in_report_order() {
+        let calls = |tool_calls| UsageMeasures {
+            tool_calls,
+            ..UsageMeasures::default()
+        };
+        let report = report(
+            "tool",
+            vec![row("Write", calls(90)), row("Bash", calls(1))],
+            calls(91),
+        );
+        let plan = Plan::resolve(&UsageOpts {
+            by: Some("tool".into()),
+            session: Some("root".into()),
+            tree: true,
+            ..opts()
+        })
+        .unwrap();
+        let text = format_detail(
+            &report,
+            Dim::Tool,
+            &plan,
+            None,
+            &ThemePalette::default(),
+            &out(),
+        );
+        assert!(
+            text.find("Write").unwrap() < text.find("Bash").unwrap(),
+            "{text}"
+        );
     }
 
     #[test]
