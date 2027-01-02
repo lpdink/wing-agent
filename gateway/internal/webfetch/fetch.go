@@ -123,13 +123,14 @@ func get(ctx context.Context, u *url.URL, transport http.RoundTripper) (Document
 			return errors.New("too many redirects")
 		}
 		r.Header.Del("Referer")
+		r.Header.Set("User-Agent", userAgent(r.URL))
 		return checkURL(r.URL)
 	}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return Document{}, false, errPublic
 	}
-	req.Header.Set("User-Agent", "Wing-WebFetch/1.0 (+https://github.com/lpdink/wing-agent)")
+	req.Header.Set("User-Agent", userAgent(req.URL))
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	res, err := client.Do(req)
 	if err != nil {
@@ -164,7 +165,9 @@ func get(ctx context.Context, u *url.URL, transport http.RoundTripper) (Document
 			return Document{}, false, e
 		}
 		doc, err = htmlDocument(text, base)
-		short := readingScore(doc.Markdown) < 400 && bytes.Contains(bytes.ToLower(data), []byte("<script"))
+		// A mobile photo note can be complete with only an image and caption.
+		photoNote := xhsNote(base) && strings.Contains(text, `id="normal_note_first_img"`) && strings.HasPrefix(doc.Markdown, "![](")
+		short := !photoNote && readingScore(doc.Markdown) < 400 && bytes.Contains(bytes.ToLower(data), []byte("<script"))
 		return doc, errors.Is(err, errShell) || (err == nil && (short || strings.HasPrefix(base.Fragment, "/"))), err
 	case strings.HasPrefix(mimeType, "text/"), mimeType == "application/json", strings.HasSuffix(mimeType, "+json"),
 		mimeType == "application/xml", strings.HasSuffix(mimeType, "+xml"), mimeType == "application/javascript",
@@ -209,6 +212,9 @@ func decode(data []byte, kind string, html bool) (string, error) {
 }
 
 func htmlDocument(text string, base *url.URL) (Document, error) {
+	if verificationPage(base) {
+		return Document{}, errors.New("site requires login or verification")
+	}
 	title, md, err := extract(text, base)
 	if err != nil {
 		return Document{}, err
@@ -255,6 +261,10 @@ func blocked(title, md string) bool {
 		return true
 	}
 	m := strings.ToLower(md)
+	if t == "安全限制" && strings.Contains(m, "switch to a secure network and retry") ||
+		strings.HasPrefix(m, "当前环境异常，完成验证后即可继续访问") && strings.Contains(m, "去验证") {
+		return true
+	}
 	switch strings.Trim(m, "# .…!\t\n") {
 	case "loading", "加载中", "正在加载", "载入中", "please wait", "sign in", "log in", "登录", "enable javascript":
 		return true

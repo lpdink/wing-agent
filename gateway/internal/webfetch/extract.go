@@ -73,6 +73,7 @@ func extract(source string, base *url.URL) (title, markdown string, err error) {
 		return "", "", err
 	}
 	original := base
+	wechat := weChatArticle(original)
 	var body *html.Node
 	tabs := make(map[string]bool)
 	var baseSet bool
@@ -83,6 +84,10 @@ func extract(source string, base *url.URL) (title, markdown string, err error) {
 			return "", "", errDOMLimit
 		}
 		switch n.DataAtom {
+		case atom.Div:
+			if wechat {
+				restoreWeChatArticle(n)
+			}
 		case atom.Title:
 			if n.Parent.DataAtom == atom.Head && title == "" {
 				title = htmlLine(dom.CollectText(n))

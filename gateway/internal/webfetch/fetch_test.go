@@ -154,7 +154,11 @@ func TestFailureTemplatesAndBoundaries(t *testing.T) {
 			t.Fatalf("unexpected %v retry %t", err, retry)
 		}
 	}
-	for _, body := range []string{`<title>Sign in</title><main>Account</main>`, `<h1>Title alone</h1>`, `<main>请完成安全验证</main>`} {
+	for _, body := range []string{
+		`<title>Sign in</title><main>Account</main>`, `<h1>Title alone</h1>`, `<main>请完成安全验证</main>`,
+		`<title>安全限制</title><p>IP at risk. Switch to a secure network and retry.</p>`,
+		`<h2>环境异常</h2><p>当前环境异常，完成验证后即可继续访问。</p><a href="/verify">去验证</a>`,
+	} {
 		if _, err := htmlDocument(body, articleURL); !errors.Is(err, errShell) {
 			t.Errorf("accepted %s", body)
 		}

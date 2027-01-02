@@ -13,6 +13,17 @@ MODEL = "probe/webfetch"
 URL = "http://public.example/guide"
 
 
+def proxy_env(proxy: str) -> dict[str, str]:
+    return {
+        "http_proxy": proxy,
+        "HTTP_PROXY": proxy,
+        "HTTPS_PROXY": proxy,
+        "https_proxy": proxy,
+        "NO_PROXY": "localhost,127.0.0.1",
+        "no_proxy": "localhost,127.0.0.1",
+    }
+
+
 @pytest.mark.asyncio
 async def test_webfetch_model_roundtrip_and_public_boundary(tmp_path: Path) -> None:
     seen = []
@@ -45,13 +56,7 @@ async def test_webfetch_model_roundtrip_and_public_boundary(tmp_path: Path) -> N
         async with await Probe.start(
             tmp_path / "probe",
             models=[MODEL],
-            env_overrides={
-                "http_proxy": proxy,
-                "HTTP_PROXY": proxy,
-                "HTTPS_PROXY": proxy,
-                "https_proxy": proxy,
-                "NO_PROXY": "localhost,127.0.0.1",
-            },
+            env_overrides=proxy_env(proxy),
         ) as probe:
             probe.register(
                 MODEL,
@@ -108,3 +113,67 @@ async def test_webfetch_model_roundtrip_and_public_boundary(tmp_path: Path) -> N
             await restricted.chat("no web access")
             assert not results_of(restricted)["off"]["tool_success"]
             assert seen == ["public.example", "public.example"]
+
+
+@pytest.mark.asyncio
+async def test_webfetch_mobile_shares(tmp_path: Path) -> None:
+    requests: list[tuple[str, str]] = []
+
+    async def share(request: web.Request) -> web.Response:
+        requests.append((request.path, request.headers["User-Agent"]))
+        if request.path == "/o/share":
+            raise web.HTTPFound("http://www.xiaohongshu.com/discovery/item/123")
+        if request.path == "/discovery/item/123":
+            html = (
+                '<img id="normal_note_first_img" src="/photo.jpg">'
+                "<p>图文笔记</p><script></script>"
+            )
+        elif request.path == "/s/post":
+            html = (
+                '<h1>标题</h1><div class="rich_media_content" id="js_content" '
+                'style="visibility:hidden;opacity:0;"><p>文章原文</p></div>'
+            )
+        elif request.path == "/s/blocked":
+            raise web.HTTPFound("http://mp.weixin.qq.com/mp/wappoc_appmsgcaptcha")
+        else:
+            html = "<h2>环境异常</h2><p>去验证</p>"
+        return web.Response(content_type="text/html", text=html)
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", share)
+    async with TestServer(app, host="127.0.0.1") as upstream:
+        proxy = str(upstream.make_url("/"))
+        async with await Probe.start(
+            tmp_path / "probe",
+            models=[MODEL],
+            env_overrides=proxy_env(proxy),
+        ) as probe:
+            urls = {
+                "note": "http://xhslink.com/o/share",
+                "post": "http://mp.weixin.qq.com/s/post",
+                "blocked": "http://mp.weixin.qq.com/s/blocked",
+            }
+            probe.register(
+                MODEL,
+                Turn.of(
+                    tool_calls=[
+                        ToolCall("WebFetch", {"url": url}, id=key)
+                        for key, url in urls.items()
+                    ]
+                ),
+                Turn.of(text="done"),
+            )
+            session = await probe.session(model=MODEL, tools=["WebFetch"])
+            await session.chat("read shared posts")
+            results = results_of(session)
+            assert results["note"]["tool_success"] and results["post"]["tool_success"]
+            note = results["note"]["tool_result"]
+            assert "图文笔记" in note and "http://www.xiaohongshu.com/photo.jpg" in note
+            assert "static only" not in note
+            assert "文章原文" in results["post"]["tool_result"]
+            assert not results["blocked"]["tool_success"]
+            assert "verification" in results["blocked"]["tool_result"]
+            assert len(requests) == 5
+            for path, ua in requests:
+                assert "Wing-WebFetch/" in ua
+                assert ("Mobile" in ua) == (path != "/mp/wappoc_appmsgcaptcha")
