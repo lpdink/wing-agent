@@ -219,6 +219,10 @@ pub async fn run(args: RunArgs, json: bool) -> ExitCode {
 }
 
 async fn run_inner(args: RunArgs) -> Result<RunOutput> {
+    if args.tool_call_id.is_none() && args.prompt.is_empty() {
+        anyhow::bail!("-p/--prompt is empty. No gateway was contacted. Provide a task prompt.");
+    }
+
     // 1. Ensure gateway is running.
     let http = common::connect().await?;
 
