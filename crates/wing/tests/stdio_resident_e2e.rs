@@ -22,7 +22,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::WebSocketStream;
 
 mod common;
@@ -47,6 +47,7 @@ const STREAM_KINDS: &[&str] = &[
 /// 单条 stdout 帧 / 进程退出的等待上限（远小于 CI 超时，失败时快速失败）。
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+const STDIN_READ_ERROR: &str = "failed to read stdin";
 
 // ============================================================
 // 假网关：场景与共享状态
@@ -69,6 +70,8 @@ enum Scenario {
     /// 每收到一条 send 就推一轮（turn_started → assistant → result），
     /// result 文本 = `turn-{seq}`。
     Turns,
+    /// 第一条 send 正常，第二条等待测试放行后返回 HTTP 500。
+    RejectSecondSend,
     /// 第一条 send 先推 turn_started + assistant，收到放行信号再推 result。
     HoldFirstTurn,
     /// 第一条 send：只推 turn_started + assistant；收到 interrupt 后推
@@ -93,6 +96,7 @@ struct FakeGateway {
     subscriptions: Mutex<Vec<Value>>,
     /// interrupt 请求计数。
     interrupts: AtomicUsize,
+    reject_send: Notify,
     /// HTTP → WS 的通知口（WS 升级后由 WS 任务取走）。
     notify: Mutex<Option<mpsc::UnboundedSender<HttpEvent>>>,
     /// 通知口的接收端（WS 升级时一次性取走；一个测试一个客户端连接）。
@@ -114,14 +118,10 @@ impl FakeGateway {
         }
     }
 
-    /// 记一条 send 并唤醒 WS 侧。
-    fn on_send(&self, content: String) {
-        let seq = {
-            let mut sends = self.sends.lock().unwrap();
-            sends.push(content);
-            sends.len()
-        };
-        self.notify(HttpEvent::Send { seq });
+    fn record_send(&self, content: String) -> usize {
+        let mut sends = self.sends.lock().unwrap();
+        sends.push(content);
+        sends.len()
     }
 }
 
@@ -166,7 +166,15 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
                     .ok()
                     .and_then(|v| v["content"].as_str().map(str::to_string))
                     .unwrap_or_default();
-                gateway.on_send(content);
+                let seq = gateway.record_send(content);
+                if matches!(gateway.scenario, Scenario::RejectSecondSend) && seq == 2 {
+                    gateway.reject_send.notified().await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                    return;
+                }
+                gateway.notify(HttpEvent::Send { seq });
                 r#"{"ok":true,"request_id":"fake-req"}"#.to_string()
             }
             "/api/session/interrupt" => {
@@ -204,7 +212,7 @@ async fn drive_ws(
                 let subscription = gateway.subscriptions.lock().unwrap().last().cloned();
                 let mut output = ScriptedEvents { ws: &mut ws, subscription: subscription.as_ref() };
                 match (gateway.scenario, event) {
-                    (Scenario::Turns, HttpEvent::Send { seq }) => {
+                    (Scenario::Turns | Scenario::RejectSecondSend, HttpEvent::Send { seq }) => {
                         emit_turn(&mut output, seq).await;
                     }
                     (Scenario::HoldFirstTurn, HttpEvent::Send { seq: 1 }) => {
@@ -462,6 +470,7 @@ impl WingProcess {
         ];
         args.extend_from_slice(extra);
         let mut child = wing_command(&args, home)
+            .env("HOME", home)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -479,9 +488,12 @@ impl WingProcess {
 
     /// 投一条 stdin NDJSON 帧。
     async fn write_line(&mut self, line: &str) {
+        self.write_bytes(format!("{line}\n").as_bytes()).await;
+    }
+
+    async fn write_bytes(&mut self, bytes: &[u8]) {
         let stdin = self.stdin.as_mut().expect("stdin still open");
-        stdin.write_all(line.as_bytes()).await.unwrap();
-        stdin.write_all(b"\n").await.unwrap();
+        stdin.write_all(bytes).await.unwrap();
         stdin.flush().await.unwrap();
     }
 
@@ -540,21 +552,61 @@ impl WingProcess {
         stderr
     }
 
-    /// 等进程退出并断言退出码（stdin 已被幂等关闭）。
-    async fn expect_exit(&mut self, code: i32) {
-        self.stdin = None;
-        let status = tokio::time::timeout(EXIT_TIMEOUT, self.child.wait())
-            .await
-            .unwrap_or_else(|_| panic!("process did not exit; frames so far: {:?}", self.frames))
-            .unwrap();
+    async fn wait_for_stdin_read_error(&mut self) -> String {
+        let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
+        let mut stderr = String::new();
+        loop {
+            let start = stderr.len();
+            let read = tokio::time::timeout_at(deadline, self.stderr.read_line(&mut stderr))
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for stdin read error: {stderr}"))
+                .unwrap();
+            assert_ne!(
+                read, 0,
+                "stderr closed before the stdin read error: {stderr}"
+            );
+            if stderr[start..].contains(STDIN_READ_ERROR) {
+                return stderr;
+            }
+        }
+    }
 
-        let stderr = self.drain_stderr().await;
+    /// 等进程退出，收齐 stdout 帧并保留 stderr 供诊断断言。
+    async fn expect_exit(&mut self, code: i32) -> String {
+        self.close_stdin();
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let (status, _, _) = tokio::time::timeout(EXIT_TIMEOUT, async {
+            tokio::try_join!(
+                self.child.wait(),
+                self.stdout.read_to_string(&mut stdout),
+                self.stderr.read_to_string(&mut stderr),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("process did not exit; frames so far: {:?}", self.frames))
+        .unwrap();
+        self.frames.extend(stdout.lines().map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("non-JSON stdout line ({e}): {line}"))
+        }));
         assert_eq!(
             status.code(),
             Some(code),
             "unexpected exit code\nstderr: {stderr}\nframes: {:?}",
             self.frames
         );
+        stderr
+    }
+
+    fn assert_successful_results(&self, expected: &[&str]) {
+        let results: Vec<_> = self.frames.iter().filter(|f| is_result(f)).collect();
+        assert_eq!(results.len(), expected.len(), "{:?}", self.frames);
+        for (result, text) in results.into_iter().zip(expected) {
+            assert_eq!(result["subtype"], "success");
+            assert_eq!(result["is_error"], false);
+            assert_eq!(result["result"], *text);
+        }
     }
 }
 
@@ -624,6 +676,7 @@ async fn start_gateway(scenario: Scenario, tag: &str) -> (PathBuf, Arc<FakeGatew
         sends: Mutex::new(Vec::new()),
         subscriptions: Mutex::default(),
         interrupts: AtomicUsize::new(0),
+        reject_send: Notify::new(),
         notify: Mutex::new(Some(notify_tx)),
         events: Mutex::new(Some(notify_rx)),
     });
@@ -667,7 +720,9 @@ async fn resident_serves_multiple_turns_and_exits_on_eof() {
 
     // EOF 收尾：退出码 = 最后一轮（成功 = 0）。
     wing.close_stdin();
-    wing.expect_exit(0).await;
+    let stderr = wing.expect_exit(0).await;
+    assert!(!stderr.contains(STDIN_READ_ERROR), "{stderr}");
+    wing.assert_successful_results(&["turn-1", "turn-2"]);
     cleanup(&home);
     assert_live_subscription(
         &gateway.subscriptions.lock().unwrap(),
@@ -702,8 +757,142 @@ async fn resident_eof_waits_for_the_in_flight_turn() {
     assert_eq!(result["result"], "turn-1");
     assert_eq!(result["subtype"], "success");
 
-    wing.expect_exit(0).await;
+    let stderr = wing.expect_exit(0).await;
+    assert!(!stderr.contains(STDIN_READ_ERROR), "{stderr}");
+    assert_eq!(gateway.sends(), ["slow"]);
+    wing.assert_successful_results(&["turn-1"]);
     cleanup(&home);
+}
+
+#[tokio::test]
+async fn resident_read_error_after_success_fails_the_process() {
+    let (home, gateway, _port) = start_gateway(Scenario::Turns, "resident-stdin-error").await;
+    let mut wing = WingProcess::spawn(&home).await;
+
+    wing.write_line(&user_frame("first")).await;
+    wing.read_frame("first result", is_result).await;
+
+    let mut input = b"\xff\n".to_vec();
+    input.extend(format!("{}\n", user_frame("second")).bytes());
+    wing.write_bytes(&input).await;
+
+    let stderr = wing.expect_exit(1).await;
+    assert_stdin_read_error(&stderr);
+    assert_eq!(gateway.sends(), ["first"]);
+    wing.assert_successful_results(&["turn-1"]);
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn resident_read_error_waits_for_the_in_flight_turn() {
+    let (home, gateway, _port) =
+        start_gateway(Scenario::HoldFirstTurn, "resident-stdin-in-flight").await;
+    let mut wing = WingProcess::spawn(&home).await;
+
+    wing.write_line(&user_frame("first")).await;
+    wing.read_frame("assistant frame", |f| f["type"] == "assistant")
+        .await;
+    wing.write_bytes(b"\xff\n").await;
+    let mut stderr = wing.wait_for_stdin_read_error().await;
+    assert!(
+        wing.is_running(),
+        "resident exited before the in-flight result"
+    );
+
+    gateway.notify(HttpEvent::FinishFirstTurn);
+    stderr.push_str(&wing.expect_exit(1).await);
+    assert_stdin_read_error(&stderr);
+    assert_eq!(gateway.sends(), ["first"]);
+    wing.assert_successful_results(&["turn-1"]);
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn resident_reports_read_error_when_forwarding_also_fails() {
+    let (home, gateway, _port) =
+        start_gateway(Scenario::RejectSecondSend, "resident-send-error").await;
+    let mut wing = WingProcess::spawn(&home).await;
+    wing.write_line(&user_frame("first")).await;
+    wing.read_frame("first result", is_result).await;
+
+    let mut input = format!("{}\n", user_frame("second")).into_bytes();
+    input.extend_from_slice(b"\xff\n");
+    wing.write_bytes(&input).await;
+
+    // Release the failed HTTP response only after the reader has recorded the stdin error.
+    let logs = home.join("tui/logs");
+    tokio::time::timeout(READ_TIMEOUT, async {
+        loop {
+            if std::fs::read_dir(&logs).unwrap().flatten().any(|file| {
+                std::fs::read_to_string(file.path())
+                    .unwrap_or_default()
+                    .contains("reading stdin failed")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reader should record the stdin error while the HTTP response is withheld");
+    gateway.reject_send.notify_one();
+
+    let stderr = wing.expect_exit(1).await;
+    assert_stdin_read_error(&stderr);
+    assert!(stderr.contains("Failed to send message"), "{stderr}");
+    assert!(stderr.contains("500"), "{stderr}");
+    assert_eq!(gateway.sends(), ["first", "second"]);
+    wing.assert_successful_results(&["turn-1"]);
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn resident_distinguishes_read_error_from_eof_before_first_prompt() {
+    let (home, gateway, _port) = start_gateway(Scenario::Turns, "resident-stdin-no-prompt").await;
+    let mut wing = WingProcess::spawn(&home).await;
+    wing.write_bytes(b"\xff\n").await;
+    let stderr = wing.expect_exit(1).await;
+    assert_stdin_read_error(&stderr);
+    assert!(
+        !stderr.contains("stdin closed before receiving user message"),
+        "{stderr}"
+    );
+    assert!(gateway.sends().is_empty());
+    wing.assert_successful_results(&[]);
+    cleanup(&home);
+
+    let (home, gateway, _port) = start_gateway(Scenario::Turns, "resident-stdin-empty-eof").await;
+    let mut wing = WingProcess::spawn(&home).await;
+    let stderr = wing.expect_exit(1).await;
+    assert!(
+        stderr.contains("stdin closed before receiving user message"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(STDIN_READ_ERROR), "{stderr}");
+    assert!(gateway.sends().is_empty());
+    wing.assert_successful_results(&[]);
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn resident_skips_invalid_json_without_failing_eof() {
+    let (home, gateway, _port) = start_gateway(Scenario::Turns, "resident-invalid-json").await;
+    let mut wing = WingProcess::spawn(&home).await;
+    wing.write_line(&user_frame("first")).await;
+    wing.read_frame("first result", is_result).await;
+    wing.write_line("{").await;
+    wing.write_line(&user_frame("second")).await;
+
+    let stderr = wing.expect_exit(0).await;
+    assert!(!stderr.contains(STDIN_READ_ERROR), "{stderr}");
+    assert_eq!(gateway.sends(), ["first", "second"]);
+    wing.assert_successful_results(&["turn-1", "turn-2"]);
+    cleanup(&home);
+}
+
+fn assert_stdin_read_error(stderr: &str) {
+    assert_eq!(stderr.matches(STDIN_READ_ERROR).count(), 1, "{stderr}");
+    assert!(stderr.contains("InvalidData"), "{stderr}");
 }
 
 /// c) 中断形状（CloudCLI）：interrupt → interrupted → 合成终态帧 +
