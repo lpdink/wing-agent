@@ -483,7 +483,7 @@ impl Widget for ChatViewWidget<'_> {
                 );
                 // Row 0 is top padding.
                 let (lines, scroll) =
-                    cell.paragraph_window(skip.saturating_sub(1) as u16, text_area.height);
+                    cell.paragraph_window(skip.saturating_sub(1), text_area.height);
                 Paragraph::new(lines.to_vec())
                     .wrap(Wrap { trim: false })
                     .scroll((scroll, 0))
@@ -495,7 +495,7 @@ impl Widget for ChatViewWidget<'_> {
                 continue;
             }
 
-            let (lines, scroll) = cell.paragraph_window(skip as u16, cell_area.height);
+            let (lines, scroll) = cell.paragraph_window(skip, cell_area.height);
             Paragraph::new(lines.to_vec())
                 .wrap(Wrap { trim: false })
                 .scroll((scroll, 0))
@@ -705,14 +705,14 @@ mod tests {
         let height = cell.compute_height(width, &ctx);
         let frame = cell.compute_cell_frame(width, &ctx);
         let area = Rect::new(0, 0, width - super::super::media::TEXT_WIDTH_SUB, 4);
-        for skip in 0..=height as u16 {
+        for skip in 0..=height {
             let mut background = ratatui::buffer::Cell::EMPTY;
             background.set_style(Style::default().bg(palette.surface));
             let base = Buffer::filled(area, background);
             let mut full = base.clone();
             Paragraph::new(frame.lines.to_vec())
                 .wrap(Wrap { trim: false })
-                .scroll((skip, 0))
+                .scroll((u16::try_from(skip).unwrap(), 0))
                 .render(area, &mut full);
             let mut visible = base;
             let (lines, scroll) = frame.paragraph_window(skip, area.height);
@@ -876,6 +876,242 @@ mod tests {
         assert_eq!(view.cell_heights.len(), 2);
         assert!(view.cell_heights.end(0) > 0);
         assert!(view.cell_heights.end(1) > view.cell_heights.start(1));
+    }
+
+    #[test]
+    fn pending_and_discarded_bubbles_render_and_copy_the_tail_after_u16_max() {
+        use super::super::Submission;
+        use ratatui::style::Modifier;
+
+        let mut view = ChatView::new();
+        let text = format!("HEAD\n{}T0\nT1\nT2", "x\n".repeat(65_535));
+        view.push_pending("long-log".into(), Submission::text(text));
+
+        let buf = render_view(&mut view, 40, 4);
+        assert_eq!(view.content_height(), 65_541);
+        assert_eq!(view.geometry().scroll_offset, 65_537);
+        view.capture_visible_rows(&buf);
+        let bounds = (
+            view.content_point_at(2, 0).unwrap(),
+            view.content_point_at(4, 2).unwrap(),
+        );
+        let selected = view.selected_text(bounds);
+        let rendered = buffer_text(&buf);
+        let expected = ["T0", "T1", "T2", ""];
+        assert_eq!(
+            (
+                rendered.lines().map(str::trim).collect::<Vec<_>>(),
+                selected.as_deref()
+            ),
+            (expected.to_vec(), Some("T0\nT1\nT2")),
+            "geometry: {:?}; buffer:\n{rendered}",
+            view.geometry()
+        );
+
+        view.discard_pending(&["long-log".into()]);
+        let discarded = render_view(&mut view, 40, 4);
+        assert_eq!(buffer_text(&discarded), rendered);
+        for row in 0..3 {
+            assert!(discarded[(2, row)].modifier.contains(Modifier::CROSSED_OUT));
+        }
+    }
+
+    #[test]
+    fn committed_bubble_shows_the_correct_tail_across_u16_boundaries() {
+        for rows in [65_538, 65_539, 65_540, 70_000, 131_075] {
+            let mut view = ChatView::new();
+            let text = (0..rows)
+                .map(|row| format!("R{row:06}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            view.push_committed_user_message(None, text.into());
+
+            let buf = render_view(&mut view, 40, 4);
+            let rendered = buffer_text(&buf);
+            assert_eq!(
+                rendered.lines().map(str::trim).collect::<Vec<_>>(),
+                [
+                    format!("R{:06}", rows - 3),
+                    format!("R{:06}", rows - 2),
+                    format!("R{:06}", rows - 1),
+                    String::new(),
+                ],
+                "{rows} rows"
+            );
+            assert!(view.is_at_bottom());
+        }
+    }
+
+    #[test]
+    fn committed_bubble_scrolls_continuously_past_u16_max_after_a_prior_cell() {
+        let mut view = ChatView::new();
+        view.push(ChatCell::UserMessage("prior".into()));
+        let text = (0..70_000)
+            .map(|row| format!("R{row:06}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        view.push_committed_user_message(None, text.into());
+        render_view(&mut view, 40, 4);
+
+        let body_start = 4; // Three rows in the prior bubble, then one top padding row.
+        view.scroll_to(body_start + 65_535, 4);
+        for first in 65_535..=65_537 {
+            let buf = render_view(&mut view, 40, 4);
+            assert_eq!(view.geometry().scroll_offset, body_start + first);
+            for (row, text) in buffer_text(&buf).lines().enumerate() {
+                assert_eq!(text.trim(), format!("R{:06}", first + row));
+            }
+            if first < 65_537 {
+                view.scroll_down(1, 4);
+            }
+        }
+        view.scroll_up(1);
+        let buf = render_view(&mut view, 40, 4);
+        assert_eq!(view.geometry().scroll_offset, body_start + 65_536);
+        assert_eq!(buffer_text(&buf).lines().next().unwrap().trim(), "R065536");
+
+        view.jump_bottom();
+        let buf = render_view(&mut view, 40, 5);
+        assert!(view.is_at_bottom());
+        assert_eq!(view.geometry().scroll_offset, view.content_height() - 5);
+        assert_eq!(
+            buffer_text(&buf).lines().map(str::trim).collect::<Vec<_>>(),
+            ["R069996", "R069997", "R069998", "R069999", ""]
+        );
+        view.capture_visible_rows(&buf);
+        let bounds = (
+            view.content_point_at(2, 0).unwrap(),
+            view.content_point_at(9, 3).unwrap(),
+        );
+        assert_eq!(
+            view.selected_text(bounds).as_deref(),
+            Some("R069996\nR069997\nR069998\nR069999")
+        );
+
+        view.jump_top();
+        let buf = render_view(&mut view, 40, 4);
+        assert_eq!(view.geometry().scroll_offset, 0);
+        assert_eq!(
+            buffer_text(&buf).lines().map(str::trim).collect::<Vec<_>>(),
+            ["", "prior", "", ""]
+        );
+    }
+
+    #[test]
+    fn wrapped_bubble_window_matches_the_same_rows_without_a_large_prefix() {
+        let wide = format!("{} 尾行  ", "中文 text ".repeat(6));
+        let tail = format!("{wide}\n\nend  ");
+        let prefix_rows = 65_536;
+        let text = format!("{}{tail}", "x\n".repeat(prefix_rows));
+        let width = 24;
+        let height = 4;
+        let (palette, layout) = test_ctx();
+        let ctx = make_ctx(&palette, &layout);
+        let mut view = ChatView::new();
+        view.push_committed_user_message(None, text.into());
+        render_view(&mut view, width, height);
+
+        let frame = view.cells[0].compute_cell_frame(width, &ctx);
+        let skip = prefix_rows + 1;
+        assert_eq!(frame.wrapped_ends[prefix_rows - 1], prefix_rows);
+        assert!(frame.wrapped_ends[prefix_rows] > skip);
+        let (lines, local_scroll) = frame.paragraph_window(skip, 2);
+        assert_eq!(local_scroll, 1);
+        assert_eq!(lines, &frame.lines[prefix_rows..prefix_rows + 1]);
+
+        let mut reference = ChatView::new();
+        reference.push_committed_user_message(None, tail.into());
+        render_view(&mut reference, width, height);
+        view.scroll_to(skip + 1, usize::from(height));
+        reference.scroll_to(2, usize::from(height));
+        assert_eq!(
+            render_view(&mut view, width, height),
+            render_view(&mut reference, width, height)
+        );
+        assert_eq!(view.geometry().scroll_offset, skip + 1);
+        assert_eq!(reference.geometry().scroll_offset, 2);
+    }
+
+    #[test]
+    fn plain_paragraph_window_keeps_the_tail_after_u16_max() {
+        use crate::ui::cells::tool_call::ToolCallBlock;
+
+        let prefix_rows = 65_536;
+        let width = 24;
+        let height = 4;
+        let (palette, mut layout) = test_ctx();
+        layout.tool_output_max = prefix_rows + 10;
+        let ctx = make_ctx(&palette, &layout);
+        let area = Rect::new(0, 0, width, height);
+        let wide = "w".repeat(40);
+        let tail = format!("{wide}\nT0\nT1");
+        let render = |prefix: &str| {
+            let mut tool =
+                ToolCallBlock::new("Fixture".into(), serde_json::json!({}), "log".into());
+            tool.set_result(format!("HEAD\n{prefix}{tail}"), true);
+            let mut view = ChatView::new();
+            view.push(ChatCell::ToolCall(tool));
+            let mut buf = Buffer::empty(area);
+            ChatViewWidget::new(&mut view, make_ctx(&palette, &layout)).render(area, &mut buf);
+            assert!(!view.cells[0].is_prewrapped(width, &ctx));
+            assert!(
+                view.cells[0]
+                    .compute_cell_frame(width, &ctx)
+                    .wrapped_ends
+                    .len()
+                    > 4
+            );
+            (buf, view.geometry().scroll_offset)
+        };
+        let (reference, reference_offset) = render("");
+        let (actual, actual_offset) = render(&"x\n".repeat(prefix_rows));
+        assert_eq!(actual_offset, prefix_rows + reference_offset);
+        assert_eq!(actual, reference);
+        assert!(buffer_text(&actual).contains("T0"));
+        assert!(buffer_text(&actual).contains("T1"));
+    }
+
+    #[test]
+    fn oversized_source_line_keeps_the_bubble_frame_at_the_scroll_limit() {
+        let max_scroll = usize::from(u16::MAX);
+        let wide = format!("{}ABCZ", "x".repeat(max_scroll));
+        let width = super::super::media::TEXT_WIDTH_SUB + 1;
+        let mut view = ChatView::new();
+        view.push_committed_user_message(None, format!("{wide}\nT").into());
+        render_view(&mut view, width, 2);
+
+        let (palette, layout) = test_ctx();
+        let frame = view.cells[0].compute_cell_frame(width, &make_ctx(&palette, &layout));
+        assert_eq!(
+            frame.paragraph_window(max_scroll + 2, 2),
+            (&frame.lines[..1], u16::MAX)
+        );
+        assert_eq!(
+            frame.paragraph_window(max_scroll + 4, 1),
+            (&frame.lines[1..], 0)
+        );
+        assert!(frame.paragraph_window(usize::MAX, 2).0.is_empty());
+        assert!(frame.paragraph_window(max_scroll + 2, 0).0.is_empty());
+
+        // Offsets count the bubble's top padding. At max_scroll + 3 the exact rows
+        // would be C and Z, but the local scroll limit keeps A and B visible.
+        for offset in [max_scroll + 1, max_scroll + 3] {
+            view.scroll_to(offset, 2);
+            let buf = render_view(&mut view, width, 2);
+            assert_eq!(view.geometry().scroll_offset, offset);
+            assert_eq!(
+                buffer_text(&buf).lines().map(str::trim).collect::<Vec<_>>(),
+                ["A", "B"]
+            );
+        }
+
+        view.jump_bottom();
+        let buf = render_view(&mut view, width, 2);
+        assert_eq!(view.geometry().scroll_offset, max_scroll + 5);
+        assert_eq!(
+            buffer_text(&buf).lines().map(str::trim).collect::<Vec<_>>(),
+            ["T", ""]
+        );
     }
 
     #[test]
