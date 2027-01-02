@@ -67,6 +67,16 @@
 //! starts can still delay the start of the budget; `--timeout` does not cover
 //! that.
 //!
+//! During setup, a subscription 404 with `session_archived` is reported as
+//! `gone/not_found`. A 404 with `not_found` is `unknown/error` because an
+//! unknown endpoint can return the same code. Each failure is printed to
+//! stderr as it happens and returned in the final result if the batch reaches
+//! normal completion. Other subscription errors abort the batch.
+//!
+//! Each exact ID is subscribed once, in first-appearance order. Only successful
+//! subscriptions enter status probes, ask detail backfill, and cleanup. The
+//! final output has one row for every original input position.
+//!
 //! # Example (orchestrator pattern)
 //!
 //! ```sh
@@ -77,8 +87,10 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -263,14 +275,36 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     // 4. Subscribe to each session. `wing wait` reads exactly two things off the socket — `turn_result` (the turn
     // closed) and `ask` (the turn cannot close: a session blocked on a question never reaches idle) — and wants
     // neither a history snapshot nor the token stream: `replay:false` + that `kinds` list. Widen it when needed.
+    let mut seen = HashSet::new();
+    let mut subscribed = Vec::new();
+    let mut subscription_errors = Vec::new();
     for sid in session_ids {
-        http.subscribe_live_kinds(sid, &client_id, &["turn_result", "ask"])
+        if !seen.insert(sid) {
+            continue;
+        }
+        match http
+            .subscribe_live_kinds(sid, &client_id, &["turn_result", "ask"])
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to subscribe to {sid}: {e}"))?;
+        {
+            Ok(()) => subscribed.push(sid.clone()),
+            Err(error) => {
+                let Some(result) = subscription_error_result(sid, &error) else {
+                    anyhow::bail!("Failed to subscribe to {sid}: {error}");
+                };
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "wing wait: Failed to subscribe to {sid}: {error}"
+                );
+                subscription_errors.push(result);
+            }
+        }
+    }
+    if subscribed.is_empty() {
+        return Ok(order_results(session_ids, subscription_errors));
     }
 
     // 5. Initialize tracking state.
-    let mut pending: HashSet<String> = session_ids.iter().cloned().collect();
+    let mut pending: HashSet<String> = subscribed.iter().cloned().collect();
     let mut results: Vec<SessionResult> = Vec::new();
     // The last thing the probe said about each session — what a `timeout` row
     // adds to `timed out after Ns` (see [`LastSeen`]). Cleared for a session by
@@ -285,7 +319,7 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     // 6. Check initial status — "wait for idle" means idle/inactive → done now. Bounded by that same deadline
     // (see `mark_timeouts` for what happens to a session that is dropped here).
     let _ = tokio::time::timeout_at(deadline, async {
-        for sid in session_ids {
+        for sid in &subscribed {
             match http.get_session_status(sid).await {
                 Ok(st) => {
                     if is_idle(&st.status) {
@@ -435,13 +469,12 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     }
 
     // 8. Unsubscribe (best effort) — runs on both the normal and the fatal path. One shared budget for the whole
-    // sweep, with every call in flight at once: `session_ids` is the full input, and a per-session timeout would let
-    // a hanging gateway charge the cleanup N times over.
+    // sweep, with every successful subscription cleaned up at once.
     let cleanup_deadline = tokio::time::Instant::now() + CLEANUP_CAP;
     let _ = tokio::time::timeout_at(
         cleanup_deadline,
         futures_util::future::join_all(
-            session_ids
+            subscribed
                 .iter()
                 .map(|sid| http.unsubscribe(sid, &client_id)),
         ),
@@ -452,7 +485,11 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
         return Err(e);
     }
 
-    // Sort results to match input order.
+    results.extend(subscription_errors);
+    Ok(order_results(session_ids, results))
+}
+
+fn order_results(session_ids: &[String], results: Vec<SessionResult>) -> WaitOutput {
     let mut ordered: Vec<SessionResult> = Vec::new();
     for sid in session_ids {
         if let Some(r) = results.iter().find(|r| &r.session_id == sid) {
@@ -466,7 +503,38 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
         }
     }
 
-    Ok(WaitOutput { results: ordered })
+    WaitOutput { results: ordered }
+}
+
+fn subscription_error_result(sid: &str, error: &ApiClientError) -> Option<SessionResult> {
+    if error.is_session_archived() {
+        return Some(gone_result(sid, error));
+    }
+    // An unknown endpoint can also return `not_found`.
+    let ApiClientError::Api {
+        status: 404,
+        detail,
+        body: Some(body),
+    } = error
+    else {
+        return None;
+    };
+    if body.error != "not_found" {
+        return None;
+    }
+    Some(SessionResult {
+        session_id: sid.to_string(),
+        status: "unknown".into(),
+        subtype: "error".into(),
+        is_error: true,
+        result: format!(
+            "failed to subscribe (404); check the session ID and gateway endpoint: {}",
+            common::single_line(detail)
+        ),
+        num_messages: 0,
+        last_turn_end: None,
+        pending_asks: Vec::new(),
+    })
 }
 
 /// A session is idle (done) if its status is `idle` or `inactive`.
@@ -546,8 +614,8 @@ impl LastSeen {
 /// # Invariant
 ///
 /// A `timeout_at(deadline, …)` block can be dropped at any await, and when it
-/// is, **every session id is in exactly one of `pending` or `results`**: inside
-/// those blocks a `sid` must never sit in the "removed from `pending`, not yet
+/// is, **each successfully subscribed ID is in exactly one of `pending` or
+/// `results`**: inside those blocks a `sid` must never sit in the "removed from `pending`, not yet
 /// pushed to `results`" state across an `await`. That is why the sweeps compute
 /// first and write afterwards (`let res = idle_result(…).await;` then the
 /// synchronous `pending.remove` / `results.push`) — whoever lands here after a
@@ -580,10 +648,9 @@ fn mark_timeouts(
     }
 }
 
-/// The result of a session the poll found **gone**: the status endpoint answered
-/// 404, so the session is neither in memory nor on disk — waiting out
-/// `--timeout` on it would end in a `timeout` row indistinguishable from a
-/// session that is still working.
+/// The result of a session the poll found **gone** or the gateway reported as
+/// archived during subscription. Waiting out `--timeout` would give the same
+/// result as a session that is still working.
 ///
 /// `subtype` is one value (`not_found`) for both halves: an archived session is
 /// a 404 tagged `error="session_archived"`, and the difference lives in
@@ -593,9 +660,9 @@ fn mark_timeouts(
 /// Callers that need to tell the two apart read `result`; `status=gone` +
 /// `is_error` is enough to know that waiting again will not help.
 ///
-/// Synchronous on purpose: every call site pairs it with `pending.remove(&sid)`,
-/// and the invariant in [`mark_timeouts`] needs those writes to have no await
-/// between them.
+/// During polling, removing the pending ID and recording this result have no
+/// await between them (see [`mark_timeouts`]). A failed subscription never
+/// enters `pending`.
 fn gone_result(sid: &str, error: &ApiClientError) -> SessionResult {
     SessionResult {
         session_id: sid.to_string(),
@@ -767,7 +834,7 @@ async fn fill_waiting_details(
 /// already told us is `waiting`. The (re-)subscribe is the default one
 /// (`replay` absent → snapshot, `kinds` absent → all): the subscription intent
 /// for this session is replaced, which is harmless because the session has just
-/// left `pending` and step 8 unsubscribes from every `session_id` anyway.
+/// left `pending` and step 8 cleans up its subscription.
 ///
 /// `None` means the snapshot never came (budget spent, subscribe refused,
 /// stream gone, or a payload this build cannot decode) — every one of those is
@@ -890,8 +957,12 @@ fn print_text(output: &WaitOutput) {
         for ask in &r.pending_asks {
             println!("  tool_call_id:  {}", ask.tool_call_id);
         }
-        // Truncate long results for display.
-        let result_display = common::truncate_chars(&r.result, 200);
+        // Recovery hints can repeat a long ID in a command meant to be copied verbatim.
+        let result_display = if r.status == "gone" {
+            Cow::Borrowed(r.result.as_str())
+        } else {
+            Cow::Owned(common::truncate_chars(&r.result, 200))
+        };
         println!("  last_text:     {result_display}");
         println!();
     }
