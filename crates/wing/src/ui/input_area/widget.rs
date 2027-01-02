@@ -259,6 +259,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn narrow_frames_and_caret_agree_on_the_last_cell_after_a_wide_grapheme() {
+        let palette = ThemePalette::default();
+        let usage = TurnUsage::default();
+        for (prefix, symbol) in [(19u16, "⚠️"), (20, "⚠️"), (20, "👩‍💻"), (20, "界")]
+        {
+            let draft = format!("{}{symbol}Z", "a".repeat(prefix.into()));
+            let mut input = InputArea::new("");
+            input.set_text(&draft);
+            for card_width in [38, 28, 38] {
+                let wrapped = card_width == 28 && prefix == 20;
+                let area = Rect::new(0, 0, card_width, input.height(card_width));
+                let mut buf = Buffer::empty(area);
+                ComposerWidget::new(&mut input, &palette, None, MetaRail::bare(&usage))
+                    .render(area, &mut buf);
+                let (x, y) = input.text_origin();
+                assert_eq!(area.height, if wrapped { 4 } else { 3 });
+                assert_eq!(buf[(x + prefix, y)].symbol(), symbol);
+                assert_eq!(buf[(x + prefix + 1, y)].symbol(), " ");
+                let (tail_x, tail_y) = if wrapped {
+                    (x, y + 1)
+                } else {
+                    (x + prefix + 2, y)
+                };
+                assert_eq!(buf[(tail_x, tail_y)].symbol(), "Z");
+                assert_eq!(input.cursor_screen_pos(&area), (tail_x + 1, tail_y));
+                assert_eq!(input.text(), draft);
+            }
+        }
+    }
+
+    #[test]
+    fn controls_keep_the_draft_offset_without_occupying_drawn_cells() {
+        let mut input = InputArea::new("");
+        input.set_text("a\tb");
+        let palette = ThemePalette::default();
+        let usage = TurnUsage::default();
+        let area = Rect::new(0, 0, 28, input.height(28));
+        let mut buf = Buffer::empty(area);
+        ComposerWidget::new(&mut input, &palette, None, MetaRail::bare(&usage))
+            .render(area, &mut buf);
+        let (x, y) = input.text_origin();
+        assert_eq!(buf[(x, y)].symbol(), "a");
+        assert_eq!(buf[(x + 1, y)].symbol(), "b");
+        assert_eq!(buf[(x + 2, y)].symbol(), " ");
+        assert_eq!(input.cursor_screen_pos(&area), (x + 2, y));
+        let hit = super::super::pointer::hit(&input, area, x + 1, y).unwrap();
+        assert_eq!((hit.point.col, hit.focus.col), (2, 3));
+        assert_eq!(input.text(), "a\tb");
+    }
+
     /// The caret is the pointer at the place typing lands, so it follows the
     /// draft: `accent` while a draft waits in the card, the frame's own
     /// `tool_result` while the card is still empty (one register for a card

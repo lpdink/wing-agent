@@ -324,8 +324,7 @@ pub fn expanded(line: &[Segment], chips: &Chips) -> String {
 /// Char ranges of the line's chips in the flat projection, with their
 /// identities.
 ///
-/// A chip is never empty (its label has a fixed prefix), so a span is always
-/// a real range — the wrap loop below steps over it by `span.end > start`.
+/// A chip has a fixed prefix, so its span always contains at least one character.
 pub fn chip_spans(line: &[Segment], chips: &Chips) -> Vec<(Range<usize>, ChipId)> {
     let mut spans = Vec::new();
     let mut start = 0;
@@ -353,16 +352,11 @@ pub fn inside_chip(line: &[Segment], chips: &Chips, col: usize) -> bool {
 /// Where a display column inside one visual row resolves to in the draft.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnPoint {
-    /// The insertion point — never inside a chip: a column landing on a chip
-    /// resolves to the chip's leading edge. A chip is one unit and a char
-    /// index has no sub-unit precision, the same rule a wide character
-    /// already follows.
+    /// The insertion point at the start of the grapheme or chip under the pointer.
     pub point: usize,
-    /// The drag endpoint: the unit under the column is included whole, so a
-    /// chip's trailing edge.
+    /// The drag endpoint after the entire unit under the pointer.
     pub focus: usize,
-    /// Whether the column rests on a character or a chip at all, as opposed
-    /// to the blank past the row's text.
+    /// Whether the column rests on a drawn grapheme or chip.
     pub on_char: bool,
 }
 
@@ -381,30 +375,17 @@ pub fn column_point(
     display_col: usize,
     visible_cols: usize,
 ) -> ColumnPoint {
-    let flat = flat(line, chips);
-    let col = if display_col >= visible_cols {
-        row.char_end
-    } else {
-        wrap::display_col_to_char(&flat, row, display_col)
-    };
-    for (span, _) in chip_spans(line, chips) {
-        let start = wrap::char_display_offset(&flat, row, span.start);
-        let end = wrap::char_display_offset(&flat, row, span.end).min(visible_cols);
-        if (start..end).contains(&display_col) {
-            // The whole chip is the unit under the pointer — a chip never
-            // wraps, so both edges live in this very row.
-            return ColumnPoint {
-                point: span.start,
-                focus: span.end,
-                on_char: true,
-            };
-        }
-    }
-    let on_char = col < row.char_end;
-    ColumnPoint {
-        point: col,
-        focus: if on_char { col + 1 } else { col },
-        on_char,
+    match wrap::unit_at_column(line, chips, row, display_col, visible_cols) {
+        Some(unit) => ColumnPoint {
+            point: unit.start,
+            focus: unit.end,
+            on_char: true,
+        },
+        None => ColumnPoint {
+            point: row.char_end,
+            focus: row.char_end,
+            on_char: false,
+        },
     }
 }
 
@@ -931,6 +912,43 @@ mod tests {
         let point = column_point(&line, &chips, &row, 99, row.display_width);
         assert!(!point.on_char);
         assert_eq!(point.point, point.focus);
+    }
+
+    #[test]
+    fn grapheme_boundaries_do_not_cross_paste_or_image_labels() {
+        let mut chips = image_registry(&[1000]);
+        chips.add_paste("first\nsecond".into());
+        for chip in [Segment::Paste(1), Segment::Image(1)] {
+            let label_len = chips.segment_label(&chip).chars().count();
+            let chip_id = chip.chip_id().unwrap();
+            let chip_end = 2 + label_len;
+            let line = vec![
+                Segment::Text("e\u{301}".into()),
+                chip,
+                Segment::Text("\u{301}👩‍💻Z".into()),
+            ];
+            let rows = wrap::build_visual_rows(std::slice::from_ref(&line), &chips, 80);
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            let hit = |col| {
+                let p = column_point(&line, &chips, row, col, 80);
+                (p.point, p.focus)
+            };
+            assert_eq!(hit(0), (0, 2));
+            assert_eq!(hit(1 + label_len - 1), (2, chip_end));
+            assert_eq!(hit(1 + label_len), (chip_end + 1, chip_end + 4));
+            assert_eq!(hit(2 + label_len), (chip_end + 1, chip_end + 4));
+            assert_eq!(hit(3 + label_len), (chip_end + 4, chip_end + 5));
+            assert_eq!(
+                wrap::char_display_offset(&line, &chips, row, chip_end + 2),
+                1 + label_len
+            );
+            let expanded_text = match chip_id {
+                ChipId::Paste(_) => "e\u{301}first\nsecond\u{301}👩‍💻Z",
+                ChipId::Image(_) => "e\u{301}\u{301}👩‍💻Z",
+            };
+            assert_eq!(expanded(&line, &chips), expanded_text);
+        }
     }
 
     #[test]
