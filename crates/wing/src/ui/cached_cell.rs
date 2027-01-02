@@ -473,6 +473,14 @@ impl CachedCell {
         self.prewrapped_width = None;
     }
 
+    /// Invalidate palette-dependent rows and the active stream composition.
+    pub(crate) fn invalidate_palette(&mut self) {
+        self.invalidate();
+        if let Some(stream) = self.stream.as_mut() {
+            stream.invalidate_palette();
+        }
+    }
+
     /// Text length of a streaming cell (None when not streaming) — the
     /// debug-checked invariant anchor for `mutate`.
     fn stream_text_len(&self) -> Option<usize> {
@@ -803,6 +811,7 @@ impl CachedCell {
             .is_some_and(|c| c.generation == self.generation && c.width == width);
 
         if !cached_valid {
+            self.cell.refresh_palette(ctx.palette);
             let composed = self.cell.render_lines(width, ctx);
             // `width` is the cell's box; a user message renders its text in an inset area
             // (2 left, 1 right), so the row walk and the "does every line fit" test below
@@ -1151,6 +1160,86 @@ mod tests {
             layout,
             images: ImageOpts::off(),
         }
+    }
+
+    #[test]
+    fn palette_invalidation_rebuilds_stream_and_pending_lines() {
+        let dark = ThemePalette::default();
+        let light = ThemePalette::from_config(&crate::config::ColorsConfig {
+            preset: crate::config::ColorPreset::Light,
+            ..Default::default()
+        });
+        let layout = LayoutConfig::default();
+        let dark_ctx = test_ctx(&dark, &layout);
+        let light_ctx = test_ctx(&light, &layout);
+
+        let mut stream = CachedCell::new(ChatCell::AssistantMessage(String::new()));
+        stream.append_stream("**streamed response**");
+        let _ = stream.compute_lines(60, &dark_ctx);
+        stream.invalidate_palette();
+
+        let mut stream_reference =
+            CachedCell::new(ChatCell::AssistantMessage("**streamed response**".into()));
+        assert_eq!(
+            stream.compute_lines(60, &light_ctx),
+            stream_reference.compute_lines(60, &light_ctx),
+            "active markdown must match a fresh light-theme render"
+        );
+
+        let mut pending = CachedCell::new(ChatCell::PendingUserMessage("queued".into()));
+        let _ = pending.compute_lines(60, &dark_ctx);
+        pending.invalidate_palette();
+        let mut pending_reference = CachedCell::new(ChatCell::PendingUserMessage("queued".into()));
+        assert_eq!(
+            pending.compute_lines(60, &light_ctx),
+            pending_reference.compute_lines(60, &light_ctx),
+            "pending bubbles must match a fresh light-theme render"
+        );
+    }
+
+    #[test]
+    fn tool_palette_invalidation_reuses_args_without_reparsing() {
+        use crate::ui::cells::tool_call::ToolCallBlock;
+
+        let dark = ThemePalette::default();
+        let mut light = dark;
+        light.syntax = crate::config::SyntaxTheme::Light;
+        let layout = LayoutConfig::default();
+        let dark_ctx = test_ctx(&dark, &layout);
+        let light_ctx = test_ctx(&light, &layout);
+        let mut cell = CachedCell::new(ChatCell::ToolCall(ToolCallBlock::new_streaming(
+            "Write".into(),
+            "write-1".into(),
+        )));
+        cell.append_tool_args_fragment(r#"{"path":"main.rs","content":"fn demo() {}"}"#);
+        let dark_lines = cell.compute_lines(60, &dark_ctx).to_vec();
+        let parse_count = match cell.cell() {
+            ChatCell::ToolCall(block) => block.args_parse_count,
+            _ => unreachable!(),
+        };
+        cell.invalidate_palette();
+        let light_lines = cell.compute_lines(60, &light_ctx).to_vec();
+        let mut light_reference = CachedCell::new(ChatCell::ToolCall(
+            ToolCallBlock::new_streaming("Write".into(), "write-2".into()),
+        ));
+        light_reference.append_tool_args_fragment(r#"{"path":"main.rs","content":"fn demo() {}"}"#);
+        assert_eq!(
+            light_lines,
+            light_reference.compute_lines(60, &light_ctx).to_vec(),
+            "theme invalidation must match a fresh light-theme highlight"
+        );
+        assert_ne!(
+            dark_lines, light_lines,
+            "syntax colors must change with the theme"
+        );
+        assert_eq!(
+            match cell.cell() {
+                ChatCell::ToolCall(block) => block.args_parse_count,
+                _ => unreachable!(),
+            },
+            parse_count,
+            "changing syntax theme must not parse tool args again"
+        );
     }
 
     #[test]
