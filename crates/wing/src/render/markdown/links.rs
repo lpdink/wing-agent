@@ -10,6 +10,7 @@
 //! the click hit test (see the `tui-link-open` change).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use super::images::{ImageAnchor, ImageSpan, cover_span, span_for_anchor};
 use super::types::MarkdownLine;
@@ -43,7 +44,7 @@ pub struct LinkSpan {
     /// One past the last display column of the link text (exclusive).
     pub end: u16,
     /// The markdown link destination (not sanitised — see [`sanitize_osc8_target`]).
-    pub target: String,
+    pub target: Arc<str>,
 }
 
 /// Link spans of a single rendered line, in left-to-right order.
@@ -604,7 +605,7 @@ mod tests {
             kind,
             ratatui::style::Style::default(),
             text,
-            target.map(String::from),
+            target.map(Arc::from),
         )
     }
 
@@ -668,7 +669,7 @@ mod tests {
         assert_eq!(links.len(), lines.len());
         assert_eq!(links[0].len(), 1);
         assert!(links[1].is_empty());
-        assert_eq!(links[2][0].target, "https://b");
+        assert_eq!(links[2][0].target.as_ref(), "https://b");
     }
 
     // ── OSC8 ──────────────────────────────────────────────────────

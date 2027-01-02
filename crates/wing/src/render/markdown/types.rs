@@ -4,6 +4,8 @@
 //! produced by the parser. They are converted to `ratatui::text::Line` for
 //! actual terminal rendering.
 
+use std::sync::Arc;
+
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
@@ -70,7 +72,8 @@ pub struct MarkdownSegment {
     pub kind: SegmentKind,
     pub style: Style,
     pub text: String,
-    pub link_target: Option<String>,
+    /// The destination is shared by the segments of a wrapped link.
+    pub link_target: Option<Arc<str>>,
 }
 
 impl MarkdownSegment {
@@ -87,7 +90,7 @@ impl MarkdownSegment {
         kind: SegmentKind,
         style: Style,
         text: impl Into<String>,
-        link_target: Option<String>,
+        link_target: Option<Arc<str>>,
     ) -> Self {
         Self {
             kind,
@@ -140,7 +143,7 @@ impl MarkdownLine {
         kind: SegmentKind,
         style: Style,
         text: &str,
-        link_target: Option<String>,
+        link_target: Option<Arc<str>>,
     ) {
         if text.is_empty() {
             return;

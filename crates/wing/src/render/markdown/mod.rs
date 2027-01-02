@@ -1622,7 +1622,7 @@ mod tests {
                         (
                             seg.kind,
                             seg.text.clone(),
-                            seg.link_target.clone(),
+                            seg.link_target.as_deref().map(str::to_owned),
                             seg.style,
                             anchored,
                         )
@@ -1698,7 +1698,7 @@ mod tests {
         let pairs = pairs
             .into_iter()
             .flat_map(|l| l.segments)
-            .map(|s| (s.text, s.link_target, s.kind))
+            .map(|s| (s.text, s.link_target.as_deref().map(str::to_owned), s.kind))
             .collect::<Vec<_>>();
         // Adjacent same-style link segments merge, so the label and the
         // shown destination arrive as one segment.

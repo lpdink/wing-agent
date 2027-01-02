@@ -150,7 +150,7 @@ pub(super) fn place_links(
             links.push(FrameLink {
                 start,
                 end,
-                target: span.target.clone(),
+                target: span.target.as_ref().to_owned(),
             });
         }
         if !links.is_empty() {
