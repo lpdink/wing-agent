@@ -148,7 +148,7 @@ impl Heatmap<'_> {
         }
     }
 
-    /// 月份行：首列标它所在的月，其后某列覆盖了「某月 1 日」时才标（且不与前一个标签挤在一起）。
+    /// 月份行：每列优先标范围内的月初，首列可回退到范围内的首日。
     fn month_line(
         &self,
         first_monday: NaiveDate,
@@ -166,12 +166,13 @@ impl Heatmap<'_> {
         let mut pending: Option<NaiveDate> = None;
         for slot in 0..shown {
             let monday = first_monday + Duration::days(((offset + slot) * 7) as i64);
-            // 首列也优先标「这一周里的 1 号」：窗口从月末开始时（`--since 7-31`），
-            // 标 `Jul` 会让占满整列的八月无名——那一列真正属于八月。
-            let in_week = (0..7)
-                .map(|day| monday + Duration::days(day))
+            let first_day = monday.max(self.since);
+            let last_day = (monday + Duration::days(6)).min(self.until);
+            let month_start = (0..=(last_day - first_day).num_days())
+                .map(|offset| first_day + Duration::days(offset))
                 .find(|day| day.day() == 1);
-            if let Some(anchor) = in_week.or_else(|| (slot == 0).then_some(monday))
+            let fallback = (slot == 0 && first_day <= last_day).then_some(first_day);
+            if let Some(anchor) = month_start.or(fallback)
                 && pending.is_none()
             {
                 pending = Some(anchor);
@@ -442,6 +443,37 @@ mod tests {
         let lines = render("2026-08-03", "2026-10-25", &[(date("2026-08-03"), 1)]);
         assert_eq!(lines.columns, 12);
         assert_eq!(rows(&lines.lines)[0].chars().count(), 12, "周一那行 12 格");
+    }
+
+    #[test]
+    fn month_labels_use_the_dates_inside_the_visible_weeks() {
+        for (since, until, expected) in [
+            ("2024-02-29", "2024-02-29", &["Feb"][..]),
+            ("2026-07-31", "2026-08-02", &["Aug"]),
+            ("2026-08-02", "2026-08-02", &["Aug"]),
+            ("2026-10-19", "2026-11-30", &["Oct", "Nov"]),
+            ("2026-12-20", "2027-01-10", &["Dec", "Jan"]),
+            ("2026-12-31", "2026-12-31", &["Dec"]),
+        ] {
+            let lines = render(since, until, &[]);
+            let months: Vec<_> = lines.lines[0].split_whitespace().collect();
+            assert_eq!(months, expected, "{since}..={until}");
+        }
+    }
+
+    #[test]
+    fn every_single_day_has_its_own_month_label() {
+        for day in date("2025-01-01").iter_days().take(365) {
+            let lines = Heatmap {
+                since: day,
+                until: day,
+                values: &[],
+                width: 120,
+                ink: None,
+            }
+            .render();
+            assert_eq!(lines.lines[0].trim(), day.format("%b").to_string(), "{day}");
+        }
     }
 
     /// 月份标被间距规则挡住时要**延后**到下一个可用列，不能整月无名
