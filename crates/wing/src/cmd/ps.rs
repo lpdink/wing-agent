@@ -113,7 +113,7 @@ pub async fn run_ps(
     }
 }
 
-/// Watch mode: clear screen and reprint every 2 seconds.
+/// Watch mode: print a fresh snapshot every 2 seconds.
 /// Creates the HTTP client once, then polls in a loop. The palette and the
 /// output environment are resolved once too — they do not change mid-watch.
 async fn run_ps_watch(
@@ -145,13 +145,11 @@ async fn run_ps_watch(
     loop {
         match http.list_sessions_with_parent(parent).await {
             Ok(resp) => {
-                // Clear screen.
-                print!("\x1b[2J\x1b[H");
                 if json {
                     emit_json(resp.sessions, all, tags, parent);
                 } else {
                     let table = sessions_table(resp.sessions, &view, &palette, &out);
-                    print!("{table}");
+                    print!("\x1b[2J\x1b[H{table}");
                 }
             }
             Err(e) => {

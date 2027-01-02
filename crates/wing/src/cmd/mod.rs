@@ -323,11 +323,10 @@ pub enum Command {
         /// only: with --json the machine surface stays the flat list.
         #[arg(long = "tree")]
         tree: bool,
-        /// Redraw every 2 seconds (clear screen + reprint).
+        /// Refresh every 2 seconds.
         ///
-        /// A display mode, not a stream: each redraw repeats the whole table, so
-        /// piping it somewhere that reads to the end (`> file`, `| cat`) sees the
-        /// frames concatenated.
+        /// Clears and redraws the text table. With --json, each successful refresh
+        /// writes the full session array as one line.
         #[arg(short = 'w', long = "watch")]
         watch: bool,
     },
@@ -391,9 +390,10 @@ pub enum Command {
         /// Rows for a ranked breakdown (1..=200; default 20).
         #[arg(long, value_name = "N", default_value_t = usage::DEFAULT_LIMIT)]
         limit: u32,
-        /// Redraw every 2 seconds (clear screen + reprint).
+        /// Refresh every 2 seconds.
         ///
-        /// A display mode, not a stream — same shape as `wing ps -w`.
+        /// Clears and redraws the text display. With --json, each successful
+        /// refresh writes the full usage report as one line.
         #[arg(short = 'w', long = "watch")]
         watch: bool,
     },
