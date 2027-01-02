@@ -16,11 +16,15 @@
 //! **顺序不变量**（由 ReAct 循环保证）：同一消息的 delta 全部先于它的
 //! `assistant_turn`（快照），两者之间不会插入另一条消息的 delta；一轮可含
 //! 多条消息，轮边界由 `turn_started` 给出。状态机据此维持「至多一条在途消息、
-//! 至多一个打开块」，只持有 id / index / kind，delta 逐条透传（不缓存内容）。
+//! 至多一个打开块」。当前块的增量逐条透传，受未完工具参数阻挡的后续块才暂存，
+//! 在当前块完成后按首次出现顺序发出。
 //!
 //! 帧序（消息收口时）：`…content_block_stop → message_delta → message_stop`，
 //! 然后才是快照帧——SDK 的契约就是「最终完整消息仍会作为独立消息到来」。
 
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
@@ -40,28 +44,418 @@ fn mint_message_id() -> String {
     format!("msg_{nanos:016x}{seq:016x}")
 }
 
+const MAX_DEFERRED_BYTES: usize = 1024 * 1024;
+const MAX_DEFERRED_EVENTS: usize = 4096;
+const MAX_TOOL_IDS: usize = 1024;
+
 /// 在途流式消息（`message_start` 已发、`message_stop` 未发）。
 struct OpenMessage {
-    /// `message.id`——与最终快照帧同一个值（去重键）。
     id: String,
-    /// 当前打开的块（`None` = 块已收口 / 还没开）。
     open_block: Option<OpenBlock>,
-    /// 下一个 `content_block_start` 的 index（消息内单调，不复用）。
     next_index: usize,
+    // 容量或调用 ID 异常后，当前消息退回直接切块。
+    deferred: Option<Deferred>,
 }
 
-/// 一个已打开的 content block。
 struct OpenBlock {
     index: usize,
     kind: BlockKind,
 }
 
-/// 块种类（切换判据；`ToolUse` 按 tool_call_id 区分不同调用）。
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum BlockKind {
+    Prose(Prose),
+    Tool {
+        id: Option<Arc<str>>,
+        boundary: ObjectBoundary,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prose {
     Text,
     Thinking,
-    ToolUse { id: String },
+}
+
+#[derive(Default)]
+struct Deferred {
+    queue: VecDeque<PendingBlock>,
+    // None 表示调用已开始或已结束，当前调用由 open_block 识别。
+    tools: HashMap<Arc<str>, Option<QueuedTool>>,
+    bytes: usize,
+    events: usize,
+    prose_run: bool,
+}
+
+enum PendingBlock {
+    Prose(Prose, Vec<String>),
+    Tool(Arc<str>),
+}
+
+struct QueuedTool {
+    name: String,
+    fragments: Vec<String>,
+    is_final: bool,
+}
+
+enum DegradeReason {
+    Budget,
+    ReusedToolId,
+}
+
+impl Deferred {
+    fn fits(&self, bytes: usize, new_id: bool, queued: bool) -> bool {
+        bytes <= MAX_DEFERRED_BYTES - self.bytes
+            && (!new_id || self.tools.len() < MAX_TOOL_IDS)
+            && (!queued || self.events < MAX_DEFERRED_EVENTS)
+    }
+
+    fn push_prose(&mut self, kind: Prose, fragment: &str) {
+        self.bytes += fragment.len();
+        self.events += 1;
+        if self.prose_run
+            && let Some(PendingBlock::Prose(previous, fragments)) = self.queue.back_mut()
+            && *previous == kind
+        {
+            fragments.push(fragment.to_owned());
+        } else {
+            self.queue
+                .push_back(PendingBlock::Prose(kind, vec![fragment.to_owned()]));
+        }
+        self.prose_run = true;
+    }
+
+    fn release(&mut self, fragments: &[String], name_bytes: usize) {
+        self.events -= fragments.len();
+        self.bytes -= name_bytes + fragments.iter().map(String::len).sum::<usize>();
+    }
+}
+
+/// 只识别外层对象边界，JSON 校验与工具参数解释由上游负责。
+#[derive(Default)]
+enum ObjectBoundary {
+    #[default]
+    Leading,
+    Object {
+        depth: usize,
+        in_string: bool,
+        escaped: bool,
+    },
+    Complete,
+    Unknown,
+}
+
+impl ObjectBoundary {
+    fn advance(&mut self, fragment: &str) {
+        for byte in fragment.bytes() {
+            match self {
+                Self::Leading if byte == b'{' => {
+                    *self = Self::Object {
+                        depth: 1,
+                        in_string: false,
+                        escaped: false,
+                    };
+                }
+                Self::Leading | Self::Complete if json_whitespace(byte) => {}
+                Self::Object {
+                    in_string: true,
+                    escaped,
+                    ..
+                } if *escaped => *escaped = false,
+                Self::Object {
+                    in_string, escaped, ..
+                } if *in_string => match byte {
+                    b'\\' => *escaped = true,
+                    b'"' => *in_string = false,
+                    _ => {}
+                },
+                Self::Object {
+                    depth, in_string, ..
+                } => match byte {
+                    b'"' => *in_string = true,
+                    b'{' => *depth += 1,
+                    b'}' => {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            *self = Self::Complete;
+                        }
+                    }
+                    _ => {}
+                },
+                Self::Leading | Self::Complete => *self = Self::Unknown,
+                Self::Unknown => break,
+            }
+        }
+    }
+}
+
+fn json_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+impl OpenMessage {
+    fn can_switch(&self) -> bool {
+        !matches!(self.open_block.as_ref().map(|b| &b.kind),
+            Some(BlockKind::Tool { boundary, .. }) if !matches!(boundary, ObjectBoundary::Complete))
+    }
+
+    fn has_tool(&self, tool_id: &str) -> bool {
+        matches!(self.open_block.as_ref().map(|b| &b.kind),
+            Some(BlockKind::Tool { id: Some(id), .. }) if id.as_ref() == tool_id)
+    }
+
+    fn prose(&mut self, kind: Prose, fragment: &str, events: &mut Vec<Value>) {
+        if !self.can_switch()
+            && let Some(deferred) = &mut self.deferred
+        {
+            if deferred.fits(fragment.len(), false, true) {
+                deferred.push_prose(kind, fragment);
+                return;
+            }
+            self.degrade(DegradeReason::Budget, events);
+        }
+        if !matches!(self.open_block.as_ref().map(|b| &b.kind),
+            Some(BlockKind::Prose(current)) if *current == kind)
+        {
+            self.start_prose(kind, events);
+        }
+        self.emit_prose(kind, fragment, events);
+    }
+
+    fn tool(
+        &mut self,
+        id: &str,
+        name: &str,
+        fragment: &str,
+        is_final: bool,
+        events: &mut Vec<Value>,
+    ) {
+        if self.deferred.is_none() {
+            self.direct_tool(id, name, fragment, is_final, events);
+            return;
+        }
+        if self.has_tool(id) {
+            self.deferred.as_mut().unwrap().prose_run = false;
+            self.emit_tool(fragment, events);
+            if is_final {
+                self.stop_block(events);
+            }
+            self.drain(false, events);
+            return;
+        }
+
+        let blocked = !self.can_switch();
+        let deferred = self.deferred.as_mut().unwrap();
+        let reason = match deferred.tools.get(id) {
+            // 已收口调用可能还有 JSON 尾部空白，无需重新开块。
+            Some(None) if fragment.bytes().all(json_whitespace) => return,
+            Some(Some(tool)) if tool.is_final && fragment.is_empty() && is_final => return,
+            Some(None) => DegradeReason::ReusedToolId,
+            Some(Some(tool)) if tool.is_final && !fragment.bytes().all(json_whitespace) => {
+                DegradeReason::ReusedToolId
+            }
+            Some(Some(_)) => {
+                if deferred.fits(fragment.len(), false, true) {
+                    let tool = deferred.tools.get_mut(id).unwrap().as_mut().unwrap();
+                    tool.fragments.push(fragment.to_owned());
+                    tool.is_final |= is_final;
+                    deferred.bytes += fragment.len();
+                    deferred.events += 1;
+                    deferred.prose_run = false;
+                    return;
+                }
+                DegradeReason::Budget
+            }
+            None => {
+                // 只有排队时才保留工具名和参数。ID 由表和块共享同一份字符串。
+                let bytes = if blocked {
+                    id.len()
+                        .saturating_add(name.len())
+                        .saturating_add(fragment.len())
+                } else {
+                    id.len()
+                };
+                if deferred.fits(bytes, true, blocked) {
+                    let id: Arc<str> = Arc::from(id);
+                    deferred.bytes += bytes;
+                    deferred.prose_run = false;
+                    if blocked {
+                        deferred.events += 1;
+                        deferred.queue.push_back(PendingBlock::Tool(id.clone()));
+                        deferred.tools.insert(
+                            id,
+                            Some(QueuedTool {
+                                name: name.to_owned(),
+                                fragments: vec![fragment.to_owned()],
+                                is_final,
+                            }),
+                        );
+                    } else {
+                        deferred.tools.insert(id.clone(), None);
+                        self.start_tool(id, name, events);
+                        self.emit_tool(fragment, events);
+                        if is_final {
+                            self.stop_block(events);
+                        }
+                    }
+                    return;
+                }
+                DegradeReason::Budget
+            }
+        };
+        self.degrade(reason, events);
+        self.direct_tool(id, name, fragment, is_final, events);
+    }
+
+    fn direct_tool(
+        &mut self,
+        id: &str,
+        name: &str,
+        fragment: &str,
+        is_final: bool,
+        events: &mut Vec<Value>,
+    ) {
+        if id.len() > MAX_DEFERRED_BYTES {
+            // 超长 ID 只随这一片的开始帧发出，不跨事件持有。
+            self.start_block(
+                BlockKind::Tool {
+                    id: None,
+                    boundary: ObjectBoundary::default(),
+                },
+                tool_content(id, name),
+                events,
+            );
+            self.emit_tool(fragment, events);
+            self.stop_block(events);
+            return;
+        }
+        if !self.has_tool(id) {
+            self.start_tool(Arc::from(id), name, events);
+        }
+        self.emit_tool(fragment, events);
+        if is_final {
+            self.stop_block(events);
+        }
+    }
+
+    fn drain(&mut self, force: bool, events: &mut Vec<Value>) {
+        while force || self.can_switch() {
+            let Some(deferred) = &mut self.deferred else {
+                break;
+            };
+            let Some(block) = deferred.queue.pop_front() else {
+                break;
+            };
+            match block {
+                PendingBlock::Prose(kind, fragments) => {
+                    deferred.release(&fragments, 0);
+                    self.start_prose(kind, events);
+                    for fragment in fragments {
+                        self.emit_prose(kind, fragment, events);
+                    }
+                    self.stop_block(events);
+                }
+                PendingBlock::Tool(id) => {
+                    let tool = deferred.tools.get_mut(&id).unwrap().take().unwrap();
+                    deferred.release(&tool.fragments, tool.name.len());
+                    self.start_tool(id, &tool.name, events);
+                    for fragment in tool.fragments {
+                        self.emit_tool(fragment, events);
+                    }
+                    if tool.is_final {
+                        self.stop_block(events);
+                    }
+                }
+            }
+        }
+        if force {
+            self.stop_block(events);
+        }
+    }
+
+    fn degrade(&mut self, reason: DegradeReason, events: &mut Vec<Value>) {
+        let detail = match reason {
+            DegradeReason::Budget => "preview buffer limit exceeded",
+            DegradeReason::ReusedToolId => "additional arguments after the tool call ended",
+        };
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "warning: stream-json preview may be split for {} ({detail}); use the final snapshot",
+            self.id
+        );
+        self.drain(true, events);
+        self.deferred = None;
+    }
+
+    fn start_prose(&mut self, kind: Prose, events: &mut Vec<Value>) {
+        let content = match kind {
+            Prose::Text => json!({"type": "text", "text": ""}),
+            Prose::Thinking => json!({"type": "thinking", "thinking": ""}),
+        };
+        self.start_block(BlockKind::Prose(kind), content, events);
+    }
+
+    fn start_tool(&mut self, id: Arc<str>, name: &str, events: &mut Vec<Value>) {
+        let content = tool_content(&id, name);
+        self.start_block(
+            BlockKind::Tool {
+                id: Some(id),
+                boundary: ObjectBoundary::default(),
+            },
+            content,
+            events,
+        );
+    }
+
+    fn start_block(&mut self, kind: BlockKind, content: Value, events: &mut Vec<Value>) {
+        self.stop_block(events);
+        let index = self.next_index;
+        self.next_index += 1;
+        self.open_block = Some(OpenBlock { index, kind });
+        let mut event = json!({"type": "content_block_start", "index": index});
+        event["content_block"] = content;
+        events.push(event);
+    }
+
+    fn stop_block(&mut self, events: &mut Vec<Value>) {
+        if let Some(block) = self.open_block.take() {
+            events.push(json!({"type": "content_block_stop", "index": block.index}));
+        }
+    }
+
+    fn emit_prose(&self, kind: Prose, fragment: impl Into<String>, events: &mut Vec<Value>) {
+        let block = self.open_block.as_ref().unwrap();
+        let (delta_type, field) = match kind {
+            Prose::Text => ("text_delta", "text"),
+            Prose::Thinking => ("thinking_delta", "thinking"),
+        };
+        events.push(block.delta(delta_type, field, fragment.into()));
+    }
+
+    fn emit_tool(&mut self, fragment: impl Into<String> + AsRef<str>, events: &mut Vec<Value>) {
+        if fragment.as_ref().is_empty() {
+            return;
+        }
+        let block = self.open_block.as_mut().unwrap();
+        if self.deferred.is_some()
+            && let BlockKind::Tool { boundary, .. } = &mut block.kind
+        {
+            boundary.advance(fragment.as_ref());
+        }
+        events.push(block.delta("input_json_delta", "partial_json", fragment.into()));
+    }
+}
+
+fn tool_content(id: &str, name: &str) -> Value {
+    json!({"type": "tool_use", "id": id, "name": name, "input": {}})
+}
+
+impl OpenBlock {
+    fn delta(&self, kind: &str, field: &str, fragment: String) -> Value {
+        let mut event =
+            json!({"type": "content_block_delta", "index": self.index, "delta": {"type": kind}});
+        event["delta"][field] = Value::String(fragment);
+        event
+    }
 }
 
 /// 流式帧状态机（渲染器持有）。
@@ -92,38 +486,27 @@ impl StreamState {
 
     /// 文本增量 → 要发出的 SSE 事件。
     pub fn text(&mut self, content: &str) -> Vec<Value> {
-        let mut events = self.ensure_open();
-        events.extend(self.switch_block(BlockKind::Text, json!({"type": "text", "text": ""})));
-        let index = self.current_block_index();
-        events.push(json!({
-            "type": "content_block_delta",
-            "index": index,
-            "delta": {"type": "text_delta", "text": content},
-        }));
-        events
+        self.prose(Prose::Text, content)
     }
 
     /// reasoning（thinking）增量 → 要发出的 SSE 事件。
     pub fn reasoning(&mut self, content: &str) -> Vec<Value> {
+        self.prose(Prose::Thinking, content)
+    }
+
+    fn prose(&mut self, kind: Prose, content: &str) -> Vec<Value> {
         let mut events = self.ensure_open();
-        events.extend(self.switch_block(
-            BlockKind::Thinking,
-            json!({"type": "thinking", "thinking": ""}),
-        ));
-        let index = self.current_block_index();
-        events.push(json!({
-            "type": "content_block_delta",
-            "index": index,
-            "delta": {"type": "thinking_delta", "thinking": content},
-        }));
+        self.open
+            .as_mut()
+            .unwrap()
+            .prose(kind, content, &mut events);
         events
     }
 
     /// 工具参数增量 → 要发出的 SSE 事件。
     ///
-    /// `fragment` 是 provider 侧的**增量**切片（`args_buffer[emitted_len:]`，
-    /// 不重发、不重叠），逐字映射 `input_json_delta.partial_json`。`is_final`
-    /// （参数文本终结）收口该块——Anthropic 的 `content_block_stop` 语义。
+    /// `fragment` 是 provider 侧的增量切片，逐字映射到 `input_json_delta.partial_json`。
+    /// `is_final` 收口该调用，或标记待发调用可以在输出末片后收口。
     pub fn tool_call(
         &mut self,
         tool_call_id: &str,
@@ -131,29 +514,14 @@ impl StreamState {
         fragment: &str,
         is_final: bool,
     ) -> Vec<Value> {
-        // id 未知的增量不开块（provider 在 id 已知前不发事件；防御性跳过——
-        // 没有 id 就无法在快照/结果帧里对账这个块）。
         if tool_call_id.is_empty() {
             return Vec::new();
         }
         let mut events = self.ensure_open();
-        events.extend(self.switch_block(
-            BlockKind::ToolUse {
-                id: tool_call_id.to_string(),
-            },
-            json!({"type": "tool_use", "id": tool_call_id, "name": tool_name, "input": {}}),
-        ));
-        let index = self.current_block_index();
-        if !fragment.is_empty() {
-            events.push(json!({
-                "type": "content_block_delta",
-                "index": index,
-                "delta": {"type": "input_json_delta", "partial_json": fragment},
-            }));
-        }
-        if is_final {
-            events.extend(self.close_block());
-        }
+        self.open
+            .as_mut()
+            .unwrap()
+            .tool(tool_call_id, tool_name, fragment, is_final, &mut events);
         events
     }
 
@@ -167,13 +535,11 @@ impl StreamState {
         stop_reason: Option<&str>,
         usage: Option<&Value>,
     ) -> Vec<Value> {
-        let Some(open) = self.open.take() else {
+        let Some(mut open) = self.open.take() else {
             return Vec::new();
         };
         let mut events = Vec::new();
-        if let Some(block) = open.open_block {
-            events.push(json!({"type": "content_block_stop", "index": block.index}));
-        }
+        open.drain(true, &mut events);
         events.push(json!({
             "type": "message_delta",
             "delta": {
@@ -213,53 +579,9 @@ impl StreamState {
             id,
             open_block: None,
             next_index: 0,
+            deferred: Some(Deferred::default()),
         });
         vec![start]
-    }
-
-    /// 切到目标块：必要时发旧块 `content_block_stop` + 新块 `content_block_start`。
-    /// 已是同类块 = 空列表（直接追加 delta）。
-    fn switch_block(&mut self, kind: BlockKind, content_block: Value) -> Vec<Value> {
-        let open = self
-            .open
-            .as_mut()
-            .expect("switch_block 只在有在途消息时调用");
-        if open.open_block.as_ref().is_some_and(|b| b.kind == kind) {
-            return Vec::new();
-        }
-        let mut events = Vec::new();
-        if let Some(block) = open.open_block.take() {
-            events.push(json!({"type": "content_block_stop", "index": block.index}));
-        }
-        let index = open.next_index;
-        open.next_index += 1;
-        open.open_block = Some(OpenBlock { index, kind });
-        events.push(json!({
-            "type": "content_block_start",
-            "index": index,
-            "content_block": content_block,
-        }));
-        events
-    }
-
-    /// 收口当前打开块（无打开块 = 空列表）。
-    fn close_block(&mut self) -> Vec<Value> {
-        let Some(open) = self.open.as_mut() else {
-            return Vec::new();
-        };
-        match open.open_block.take() {
-            Some(block) => vec![json!({"type": "content_block_stop", "index": block.index})],
-            None => Vec::new(),
-        }
-    }
-
-    /// 当前打开块的 index（刚开/刚追加时必定有）。
-    fn current_block_index(&self) -> usize {
-        self.open
-            .as_ref()
-            .and_then(|m| m.open_block.as_ref())
-            .map(|b| b.index)
-            .expect("delta 到达时必定已有打开块")
     }
 }
 
@@ -531,6 +853,246 @@ mod tests {
             }
         }
         assert_eq!(starts, 1, "新消息重新开块");
+    }
+
+    fn delta_fragments<'a>(events: &'a [Value], key: &str) -> Vec<&'a str> {
+        events
+            .iter()
+            .filter_map(|event| event["delta"][key].as_str())
+            .collect()
+    }
+
+    fn deferred(state: &StreamState) -> &Deferred {
+        state.open.as_ref().unwrap().deferred.as_ref().unwrap()
+    }
+
+    #[test]
+    fn queued_tools_wait_for_the_current_object_and_for_each_other() {
+        let mut state = StreamState::new();
+        let first = r#"{"file":[{"name":"}界\"#;
+        let start = state.tool_call("A", "Read", first, false);
+        assert_eq!(delta_fragments(&start, "partial_json"), [first]);
+        assert!(state.reasoning("think").is_empty());
+        assert!(state.tool_call("B", "Search", "{", false).is_empty());
+        assert!(state.tool_call("C", "Read", "", true).is_empty());
+        assert!(state.tool_call("C", "ignored", "", true).is_empty());
+        let middle = r#""still }"}]"#;
+        let events = state.tool_call("A", "ignored", middle, false);
+        assert_eq!(types(&events), ["content_block_delta"]);
+        assert_eq!(delta_fragments(&events, "partial_json"), [middle]);
+        assert!(state.text("after tools").is_empty());
+
+        let events = state.tool_call("A", "ignored", "}", false);
+        assert_eq!(
+            types(&events),
+            [
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta"
+            ]
+        );
+        assert_eq!(events[1]["index"], 0);
+        assert_eq!(events[2]["content_block"]["type"], "thinking");
+        assert_eq!(events[5]["content_block"]["name"], "Search");
+        assert_eq!(delta_fragments(&events, "partial_json"), ["}", "{"]);
+        assert!(serde_json::from_str::<Value>(&format!("{first}{middle}}}")).is_ok());
+        assert!(state.tool_call("A", "Read", "  \r\n\t", false).is_empty());
+        assert!(state.tool_call("A", "Read", "", true).is_empty());
+
+        let events = state.tool_call("B", "changed", "}", false);
+        assert_eq!(events[1]["index"], 2);
+        assert_eq!(events[2]["content_block"]["id"], "C");
+        assert_eq!(events[2]["content_block"]["input"], json!({}));
+        assert_eq!(events[3]["index"], 3);
+        assert_eq!(events[4]["content_block"]["type"], "text");
+        assert_eq!(delta_fragments(&events, "text"), ["after tools"]);
+        assert_eq!((deferred(&state).bytes, deferred(&state).events), (3, 0));
+        assert!(state.tool_call("C", "Read", "", true).is_empty());
+    }
+
+    #[test]
+    fn whitespace_or_unknown_boundaries_wait_for_final_or_message_close() {
+        for args in [" \r\n", "[]", "{} trailing", "{\"unclosed"] {
+            let mut state = StreamState::new();
+            state.tool_call("A", "Read", args, false);
+            assert!(state.tool_call("B", "Read", "{}", false).is_empty());
+            assert!(state.text("queued").is_empty());
+            let events = if args.trim().is_empty() {
+                state.tool_call("A", "Read", "", true)
+            } else {
+                state.close_message(None, None)
+            };
+            assert_eq!(events[0]["type"], "content_block_stop");
+            assert_eq!(events[0]["index"], 0);
+            assert_eq!(events[1]["content_block"]["id"], "B");
+            assert_eq!(delta_fragments(&events, "partial_json"), ["{}"]);
+            assert_eq!(delta_fragments(&events, "text"), ["queued"]);
+        }
+    }
+
+    #[test]
+    fn deferred_prose_keeps_contiguous_segments() {
+        let mut state = StreamState::new();
+        state.tool_call("A", "Read", "{", false);
+        assert!(state.text("one").is_empty());
+        assert!(state.text(" two").is_empty());
+        assert!(
+            state
+                .tool_call("A", "Read", " ", false)
+                .iter()
+                .all(|e| e["index"] == 0)
+        );
+        assert!(state.text("three").is_empty());
+        let events = state.tool_call("A", "Read", "}", true);
+        assert_eq!(delta_fragments(&events, "text"), ["one", " two", "three"]);
+        let text_indices: Vec<_> = events
+            .iter()
+            .filter(|e| e["delta"]["type"] == "text_delta")
+            .map(|e| e["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(text_indices, [1, 1, 2]);
+    }
+
+    #[test]
+    fn deferred_byte_budget_counts_utf8_names_ids_and_prose_before_copying() {
+        let mut state = StreamState::new();
+        state.tool_call("A", "Read", "{", false);
+        let name = "读";
+        let id = "乙";
+        let base = "x".repeat(MAX_DEFERRED_BYTES - 1 - 1 - id.len() - name.len());
+        assert!(state.tool_call(id, name, &base, false).is_empty());
+        assert_eq!(deferred(&state).bytes, MAX_DEFERRED_BYTES - 1);
+        assert!(state.reasoning("y").is_empty());
+        assert_eq!(deferred(&state).bytes, MAX_DEFERRED_BYTES);
+        let events = state.text("z");
+        assert_eq!(delta_fragments(&events, "partial_json"), [base.as_str()]);
+        assert_eq!(delta_fragments(&events, "thinking"), ["y"]);
+        assert_eq!(delta_fragments(&events, "text"), ["z"]);
+        assert!(state.open.as_ref().unwrap().deferred.is_none());
+    }
+
+    #[test]
+    fn deferred_event_budget_counts_empty_fragments() {
+        let mut state = StreamState::new();
+        state.tool_call("A", "Read", "{", false);
+        for _ in 0..MAX_DEFERRED_EVENTS - 1 {
+            assert!(state.tool_call("B", "Read", "", false).is_empty());
+        }
+        assert_eq!(deferred(&state).events, MAX_DEFERRED_EVENTS - 1);
+        assert!(state.tool_call("B", "Read", "{", false).is_empty());
+        assert_eq!(deferred(&state).events, MAX_DEFERRED_EVENTS);
+        let events = state.tool_call("B", "Read", "}", true);
+        assert_eq!(delta_fragments(&events, "partial_json"), ["{", "}"]);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "content_block_start")
+                .count(),
+            2
+        );
+        assert!(state.open.as_ref().unwrap().deferred.is_none());
+    }
+
+    #[test]
+    fn tool_id_budget_includes_closed_calls_and_resets_for_the_next_message() {
+        let mut state = StreamState::new();
+        for i in 0..MAX_TOOL_IDS - 1 {
+            state.tool_call(&i.to_string(), "Read", "", true);
+        }
+        assert_eq!(deferred(&state).tools.len(), MAX_TOOL_IDS - 1);
+        state.tool_call("last", "Read", "", true);
+        assert_eq!(deferred(&state).tools.len(), MAX_TOOL_IDS);
+        assert!(state.tool_call("last", "Read", "", true).is_empty());
+        let events = state.tool_call("over", "Read", "{}", true);
+        assert_eq!(delta_fragments(&events, "partial_json"), ["{}"]);
+        assert!(state.open.as_ref().unwrap().deferred.is_none());
+        state.close_message(None, None);
+        let events = state.tool_call("last", "Read", "{}", true);
+        assert_eq!(events[1]["index"], 0);
+        assert_eq!(deferred(&state).tools.len(), 1);
+    }
+
+    #[test]
+    fn foreground_argument_fragments_do_not_use_the_deferred_byte_budget() {
+        let mut state = StreamState::new();
+        state.tool_call("A", "Read", "{\"s\":\"", false);
+        let large = "界".repeat(MAX_DEFERRED_BYTES / 3 + 1);
+        let events = state.tool_call("A", "Read", &large, false);
+        assert_eq!(delta_fragments(&events, "partial_json"), [large.as_str()]);
+        assert_eq!(deferred(&state).bytes, 1);
+        assert!(state.tool_call("B", "Read", "{}", false).is_empty());
+        let events = state.tool_call("A", "Read", "\"}", false);
+        assert_eq!(delta_fragments(&events, "partial_json"), ["\"}", "{}"]);
+    }
+
+    #[test]
+    fn non_whitespace_after_a_queued_final_degrades_without_replaying_prior_output() {
+        let mut state = StreamState::new();
+        state.tool_call("A", "Read", "{", false);
+        assert!(state.tool_call("B", "Read", "{}", true).is_empty());
+        let events = state.tool_call("B", "Read", "{\"retry\":true}", true);
+        assert_eq!(
+            delta_fragments(&events, "partial_json"),
+            ["{}", "{\"retry\":true}"]
+        );
+        assert_eq!(events[0]["type"], "content_block_stop");
+        assert_eq!(events[0]["index"], 0);
+        assert!(state.open.as_ref().unwrap().deferred.is_none());
+    }
+
+    #[test]
+    fn exact_limit_tool_id_can_stay_open() {
+        let mut state = StreamState::new();
+        let id = "x".repeat(MAX_DEFERRED_BYTES);
+        let events = state.tool_call(&id, "Read", "{", false);
+        assert_eq!(
+            types(&events),
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta"
+            ]
+        );
+        drop(events);
+        assert_eq!(deferred(&state).bytes, MAX_DEFERRED_BYTES);
+        let events = state.tool_call(&id, "Read", "}", true);
+        assert_eq!(
+            types(&events),
+            ["content_block_delta", "content_block_stop"]
+        );
+    }
+
+    #[test]
+    fn oversized_tool_id_never_survives_its_fragment_in_degraded_mode() {
+        let mut state = StreamState::new();
+        let id = "x".repeat(MAX_DEFERRED_BYTES + 1);
+        for (index, fragment) in ["{", "}"].into_iter().enumerate() {
+            let events = state.tool_call(&id, "Read", fragment, false);
+            let block_events = if index == 0 {
+                &events[1..]
+            } else {
+                &events[..]
+            };
+            assert_eq!(
+                types(block_events),
+                [
+                    "content_block_start",
+                    "content_block_delta",
+                    "content_block_stop"
+                ]
+            );
+            assert_eq!(block_events[0]["index"], index);
+            assert_eq!(block_events[0]["content_block"]["id"], id.as_str());
+            assert_eq!(delta_fragments(block_events, "partial_json"), [fragment]);
+            drop(events);
+            let message = state.open.as_ref().unwrap();
+            assert!(message.deferred.is_none());
+            assert!(message.open_block.is_none());
+        }
     }
 
     // ---- 收口 ----
