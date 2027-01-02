@@ -40,10 +40,7 @@ use crate::protocol::WingEvent;
 
 use super::common;
 
-/// How long the (local) gateway snapshot may take before we give up on it.
-/// Subscribe → replay is loopback-fast; this only protects against a health
-/// endpoint that lies (something answering `/api/health` without speaking the
-/// protocol).
+/// How long to wait after subscribing for the session's snapshot or a live ask.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One still-pending ask, in the shape the `ask` event carries it.
@@ -108,44 +105,29 @@ async fn asks_inner(session_id: &str, wait_secs: u64) -> Result<(AsksOutput, boo
         .await
         .map_err(|e| common::session_error(session_id, &e))?;
 
-    // The snapshot: the first `sync_session` for this session.
-    let mut status = String::new();
-    let mut asks: Vec<PendingAsk> = Vec::new();
-    let mut snapshot_seen = false;
-    while let Some(event) = next_event(&mut gateway, SNAPSHOT_TIMEOUT).await? {
+    let snapshot_deadline = Instant::now() + SNAPSHOT_TIMEOUT;
+    let (mut status, mut asks) = loop {
+        let Some(event) = snapshot_event_before(snapshot_deadline, |remaining| {
+            next_event(&mut gateway, remaining)
+        })
+        .await?
+        else {
+            anyhow::bail!(
+                "received no session snapshot within {}s of subscribing",
+                SNAPSHOT_TIMEOUT.as_secs()
+            );
+        };
         if event.session_id() != Some(session_id) {
             continue;
         }
-        match event {
-            WingEvent::SyncSession(SessionSnapshot {
-                events,
-                status: snapshot_status,
-                ..
-            }) => {
-                status = status_str(snapshot_status);
-                asks = collect_asks(events)?;
-                snapshot_seen = true;
-                break;
-            }
-            // A live ask can outrace the snapshot (subscribe lands while the
-            // turn is mid-ask). Same report either way — and the status is
-            // `waiting` by definition: an ask is outstanding.
-            _ if pending_ask(&event).is_some() => {
-                status = status_str(SessionStatus::Waiting);
-                asks.extend(pending_ask(&event));
-                snapshot_seen = true;
-                break;
-            }
-            _ => {}
+        if let WingEvent::SyncSession(SessionSnapshot { events, status, .. }) = event {
+            break (status_str(status), collect_asks(events)?);
         }
-    }
-    if !snapshot_seen {
-        anyhow::bail!(
-            "the gateway sent no session snapshot within {}s (something other \
-             than wing-gateway may be answering /api/health)",
-            SNAPSHOT_TIMEOUT.as_secs()
-        );
-    }
+        // A live ask can outrace the snapshot when the turn is mid-ask.
+        if let Some(ask) = pending_ask(&event) {
+            break (status_str(SessionStatus::Waiting), vec![ask]);
+        }
+    };
 
     // `--wait`: no ask in the snapshot — keep listening for a live one.
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
@@ -185,6 +167,25 @@ async fn asks_inner(session_id: &str, wait_secs: u64) -> Result<(AsksOutput, boo
         },
         waited_out,
     ))
+}
+
+/// Apply the first snapshot's deadline even when receiving is immediately ready.
+async fn snapshot_event_before<F>(
+    deadline: Instant,
+    receive: impl FnOnce(Duration) -> F,
+) -> Result<Option<WingEvent>>
+where
+    F: Future<Output = Result<Option<WingEvent>>>,
+{
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Ok(None);
+    }
+    let event = receive(remaining).await;
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    event
 }
 
 /// Receive one event within `timeout`; `None` = the window closed first.
@@ -324,6 +325,51 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[tokio::test]
+    async fn expired_snapshot_deadline_rejects_a_ready_ask() {
+        let ask = serde_json::from_value(ask_event_value()).unwrap();
+        let received = std::cell::Cell::new(false);
+        let event = snapshot_event_before(Instant::now(), |_| {
+            received.set(true);
+            std::future::ready(Ok(Some(ask)))
+        })
+        .await
+        .unwrap();
+        assert!(event.is_none());
+        assert!(!received.get());
+    }
+
+    #[tokio::test]
+    async fn snapshot_deadline_rejects_an_ask_returned_at_expiry() {
+        let ask = serde_json::from_value(ask_event_value()).unwrap();
+        let received = std::cell::Cell::new(false);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let event = snapshot_event_before(deadline, |_| async {
+            tokio::time::sleep_until(deadline.into()).await;
+            received.set(true);
+            Ok(Some(ask))
+        })
+        .await
+        .unwrap();
+        assert!(received.get());
+        assert!(event.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_deadline_takes_priority_over_a_stream_error_at_expiry() {
+        let received = std::cell::Cell::new(false);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let event = snapshot_event_before(deadline, |_| async {
+            tokio::time::sleep_until(deadline.into()).await;
+            received.set(true);
+            Err(anyhow::anyhow!("gateway event stream closed"))
+        })
+        .await
+        .unwrap();
+        assert!(received.get());
+        assert!(event.is_none());
     }
 
     /// 结算记录不是待答：它们是另一支事件类型（`ask_settled`），`wing asks` 只认
