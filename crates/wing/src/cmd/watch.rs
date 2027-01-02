@@ -100,8 +100,7 @@ impl WatchArgs {
             prompt: self
                 .prompt
                 .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .filter(|value| !value.trim().is_empty())
                 .map(str::to_string),
             times: self.times,
             // `wing watch` 是显式订阅：不做防环（明确意图照单全收）。
@@ -270,7 +269,7 @@ mod tests {
         watch.prompt = Some("  look at it  ".into());
         watch.times = Some(3);
         let request = watch.request("parent").unwrap();
-        assert_eq!(request.prompt.as_deref(), Some("look at it"));
+        assert_eq!(request.prompt.as_deref(), Some("  look at it  "));
         assert_eq!(request.times, Some(3));
     }
 
