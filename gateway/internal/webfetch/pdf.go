@@ -43,6 +43,14 @@ func pdfMarkdown(ctx context.Context, data []byte) (string, error) {
 	return extractPDF(ctx, data, pdfRuntime)
 }
 
+func newPDFPool(ctx context.Context, cfg wazero.RuntimeConfig) (pdfium.Pool, error) {
+	// Share compiled code only. go-pdfium's default FS mounts the host root.
+	return webassembly.Init(webassembly.Config{
+		Context: ctx, RuntimeConfig: cfg, MaxTotal: 1,
+		FSConfig: wazero.NewFSConfig(), Stdout: io.Discard, Stderr: io.Discard,
+	})
+}
+
 func extractPDF(ctx context.Context, data []byte, cfg wazero.RuntimeConfig) (md string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -66,11 +74,7 @@ func extractPDF(ctx context.Context, data []byte, cfg wazero.RuntimeConfig) (md 
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	// Share compiled code only. go-pdfium's default FS mounts the host root.
-	pool, err := webassembly.Init(webassembly.Config{
-		Context: ctx, RuntimeConfig: cfg, MaxTotal: 1,
-		FSConfig: wazero.NewFSConfig(), Stdout: io.Discard, Stderr: io.Discard,
-	})
+	pool, err := newPDFPool(ctx, cfg)
 	if err != nil {
 		return "", fmt.Errorf("initialize PDF parser: %w", err)
 	}
